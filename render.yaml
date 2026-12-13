@@ -5,6 +5,7 @@ services:
     plan: free
     buildCommand: npm install
     startCommand: node server.js
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
@@ -13,4 +14,22 @@ services:
       - key: MONGODB_URI
         sync: false
       - key: JWT_SECRET
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: SMS_API_KEY
+        sync: false
+      - key: SMS_PROVIDER
+        sync: false
+      - key: SMS_PROVIDER_URL
+        sync: false
+      - key: OPENWEATHER_API_KEY
+        sync: false
+      - key: OLA_MAPS_API_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT
         sync: false
