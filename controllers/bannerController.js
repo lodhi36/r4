@@ -43,6 +43,14 @@ const screenIdToTarget = (screenId) => {
   if (sid === 'CUSTOMER_SIGNUP') return 'CUSTOMER_SIGNUP';
   if (sid === 'SUPPLIER_SIGNUP') return 'SUPPLIER_SIGNUP';
   if (sid === 'DELIVERY_SIGNUP') return 'DELIVERY_SIGNUP';
+  if (sid === 'CUSTOMER_SPLASH') return 'CUSTOMER_SPLASH';
+  if (sid === 'SUPPLIER_SPLASH') return 'SUPPLIER_SPLASH';
+  if (sid === 'DELIVERY_SPLASH') return 'DELIVERY_SPLASH';
+  if (sid === 'SUPPLIER_PENDING') return 'SUPPLIER_PENDING';
+  if (sid === 'DELIVERY_PENDING') return 'DELIVERY_PENDING';
+  if (sid === 'LIVE_TRACKING') return 'LIVE_TRACKING';
+  if (sid === 'CATEGORY_IMAGES') return 'CATEGORY_IMAGES';
+  if (sid === 'PRODUCT_PROMOTION') return 'PRODUCT_PROMOTION';
   return sid;
 };
 
@@ -63,6 +71,14 @@ const targetToScreenId = (target) => {
   if (t === 'CUSTOMER_SIGNUP') return 'CUSTOMER_SIGNUP';
   if (t === 'SUPPLIER_SIGNUP') return 'SUPPLIER_SIGNUP';
   if (t === 'DELIVERY_SIGNUP') return 'DELIVERY_SIGNUP';
+  if (t === 'CUSTOMER_SPLASH') return 'CUSTOMER_SPLASH';
+  if (t === 'SUPPLIER_SPLASH') return 'SUPPLIER_SPLASH';
+  if (t === 'DELIVERY_SPLASH') return 'DELIVERY_SPLASH';
+  if (t === 'SUPPLIER_PENDING') return 'SUPPLIER_PENDING';
+  if (t === 'DELIVERY_PENDING') return 'DELIVERY_PENDING';
+  if (t === 'LIVE_TRACKING') return 'LIVE_TRACKING';
+  if (t === 'CATEGORY_IMAGES') return 'CATEGORY_IMAGES';
+  if (t === 'PRODUCT_PROMOTION') return 'PRODUCT_PROMOTION';
   return null;
 };
 
@@ -339,13 +355,23 @@ exports.deleteBanner = async (req, res) => {
     const banner = await Banner.findByIdAndDelete(req.params.id);
     if (!banner) return res.status(404).json({ success: false, message: 'Banner not found' });
     
-    // Clear in ScreenMedia if mapped
+    // Clear image in ScreenMedia cleanly (preserve Lottie if present)
+    let updatedScreenDoc = null;
     if (banner.imageUrl) {
       try {
-        await ScreenMedia.updateMany(
-          { $or: [{ imageUrl: banner.imageUrl }, { mediaUrl: banner.imageUrl }] },
-          { imageUrl: '', mediaUrl: '', isActive: false }
-        );
+        const matchingScreens = await ScreenMedia.find({
+          $or: [{ imageUrl: banner.imageUrl }, { mediaUrl: banner.imageUrl }]
+        });
+        for (const scr of matchingScreens) {
+          scr.imageUrl = '';
+          scr.mediaUrl = scr.lottieUrl || '';
+          scr.currentMediaType = scr.lottieUrl ? 'LOTTIE' : 'NONE';
+          if (!scr.lottieUrl) scr.isActive = false;
+          scr.version = (scr.version || 1) + 1;
+          await scr.save();
+          cacheService.del(`screen_media_${scr.screenId}`);
+          updatedScreenDoc = scr;
+        }
         const mappedSid = targetToScreenId(banner.target);
         if (mappedSid) cacheService.del(`screen_media_${mappedSid}`);
       } catch (_) {}
@@ -375,7 +401,13 @@ exports.deleteBanner = async (req, res) => {
       io.emit('banner_change', { type: 'delete', id: bannerId, target: banner.target });
       io.emit('BANNERS_UPDATED', { target: banner.target });
       const sid = targetToScreenId(banner.target);
-      if (sid) io.emit(`screen_media_${sid.toLowerCase()}`, { screenId: sid, imageUrl: '' });
+      if (updatedScreenDoc) {
+        io.emit('screen_media_updated', updatedScreenDoc);
+        io.emit(`screen_media_${String(updatedScreenDoc.screenId).toLowerCase()}`, updatedScreenDoc);
+      } else if (sid) {
+        io.emit('screen_media_updated', { screenId: sid, imageUrl: '', mediaUrl: '' });
+        io.emit(`screen_media_${sid.toLowerCase()}`, { screenId: sid, imageUrl: '' });
+      }
     }
 
     cacheService.clearPrefix('banners');

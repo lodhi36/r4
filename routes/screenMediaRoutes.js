@@ -621,9 +621,20 @@ router.post('/:screenId/upload', (req, res, next) => {
           'RIDER_HOME': 'RIDER',
           'SUPPLIER_HOME': 'SUPPLIER',
           'SPLASH_SCREEN': 'SPLASH',
+          'CUSTOMER_SPLASH': 'CUSTOMER_SPLASH',
+          'SUPPLIER_SPLASH': 'SUPPLIER_SPLASH',
+          'DELIVERY_SPLASH': 'DELIVERY_SPLASH',
+          'SUPPLIER_PENDING': 'SUPPLIER_PENDING',
+          'DELIVERY_PENDING': 'DELIVERY_PENDING',
+          'CUSTOMER_SIGNUP': 'CUSTOMER_SIGNUP',
+          'SUPPLIER_SIGNUP': 'SUPPLIER_SIGNUP',
+          'DELIVERY_SIGNUP': 'DELIVERY_SIGNUP',
+          'LIVE_TRACKING': 'LIVE_TRACKING',
+          'CATEGORY_IMAGES': 'CATEGORY_IMAGES',
+          'PRODUCT_PROMOTION': 'PRODUCT_PROMOTION',
           'ROLE_SELECTION': 'ROLE_SELECTION',
         };
-        const bannerTarget = targetMap[sid] || 'USER';
+        const bannerTarget = targetMap[sid] || sid;
 
         let banner = await Banner.findOne({
           $or: [
@@ -799,8 +810,10 @@ router.delete('/:screenId', async (req, res) => {
           const io = req.app.get('io') || global.io;
           if (io && oldBanners.length > 0) {
             oldBanners.forEach((b) => {
-              io.emit('banner_deleted', b._id);
-              io.emit('banner_change', { type: 'delete', id: b._id, banner: b });
+              const bid = String(b._id);
+              io.emit('banner_deleted', { id: bid, _id: bid, target: b.target });
+              io.emit('banner_change', { type: 'delete', id: bid, target: b.target, banner: b });
+              io.emit('BANNERS_UPDATED', { target: b.target });
             });
             console.log(`📡 [Socket Emit] banner_deleted broadcasted for ${oldBanners.length} banners`);
           }
@@ -811,20 +824,20 @@ router.delete('/:screenId', async (req, res) => {
     }
 
     if (targetType === 'IMAGE') {
-      if (screen.imageUrl) {
-        const oldPath = path.join(uploadDir, path.basename(screen.imageUrl));
+      const prevImg = screen.imageUrl;
+      if (prevImg && !prevImg.startsWith('data:')) {
+        const oldPath = path.join(uploadDir, path.basename(prevImg));
         if (fs.existsSync(oldPath)) {
           try { fs.unlinkSync(oldPath); } catch (_) {}
         }
       }
       screen.imageUrl = '';
-      if (screen.mediaUrl === screen.imageUrl) {
-        screen.mediaUrl = screen.lottieUrl || '';
-      }
+      screen.mediaUrl = screen.lottieUrl || '';
       screen.currentMediaType = screen.lottieUrl ? 'LOTTIE' : 'NONE';
     } else if (targetType === 'LOTTIE') {
-      if (screen.lottieUrl) {
-        const oldPath = path.join(uploadDir, path.basename(screen.lottieUrl));
+      const prevLottie = screen.lottieUrl;
+      if (prevLottie && !prevLottie.startsWith('data:')) {
+        const oldPath = path.join(uploadDir, path.basename(prevLottie));
         if (fs.existsSync(oldPath)) {
           try { fs.unlinkSync(oldPath); } catch (_) {}
         }
@@ -833,13 +846,11 @@ router.delete('/:screenId', async (req, res) => {
       if (screen.lottieConfig) {
         screen.lottieConfig.rawJson = null;
       }
-      if (screen.mediaUrl === screen.lottieUrl) {
-        screen.mediaUrl = screen.imageUrl || '';
-      }
+      screen.mediaUrl = screen.imageUrl || '';
       screen.currentMediaType = screen.imageUrl ? 'IMAGE' : 'NONE';
     } else {
       // Remove ALL
-      const filesToDelete = [screen.imageUrl, screen.lottieUrl, screen.mediaUrl].filter(Boolean);
+      const filesToDelete = [screen.imageUrl, screen.lottieUrl, screen.mediaUrl].filter((f) => f && !f.startsWith('data:'));
       filesToDelete.forEach((f) => {
         const oldPath = path.join(uploadDir, path.basename(f));
         if (fs.existsSync(oldPath)) {
@@ -851,6 +862,23 @@ router.delete('/:screenId', async (req, res) => {
       screen.mediaUrl = '';
       screen.currentMediaType = 'NONE';
       if (screen.lottieConfig) screen.lottieConfig.rawJson = null;
+    }
+
+    if (sid === 'SPLASH_SCREEN' && (targetType === 'IMAGE' || targetType === 'ALL')) {
+      try {
+        const AdminSettings = require('../models/AdminSettings');
+        const settings = await AdminSettings.findOne();
+        if (settings?.splashScreen) {
+          settings.splashScreen.splashImage = screen.lottieUrl || '';
+          settings.splashScreen.updatedAt = new Date();
+          await settings.save();
+          const io = req.app.get('io') || global.io;
+          if (io) {
+            io.emit('splash_screen_updated', settings.splashScreen);
+            io.emit('splash_updated', settings.splashScreen);
+          }
+        }
+      } catch (_) {}
     }
 
     screen.version = (screen.version || 1) + 1;
