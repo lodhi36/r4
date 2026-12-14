@@ -125,6 +125,8 @@ const staticUploadsMiddleware = express.static(path.join(__dirname, 'uploads'), 
   maxAge: '7d',
   immutable: true,
   setHeaders: (res, filePath) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     if (filePath.endsWith('.mp4') || filePath.endsWith('.webm')) {
       res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
       res.setHeader('Accept-Ranges', 'bytes');
