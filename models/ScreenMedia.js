@@ -25,6 +25,11 @@ const screenMediaSchema = new mongoose.Schema(
         'CUSTOMER_SIGNUP',
         'DELIVERY_SIGNUP',
         'SUPPLIER_SIGNUP',
+        'CUSTOMER_SPLASH',
+        'SUPPLIER_SPLASH',
+        'DELIVERY_SPLASH',
+        'SUPPLIER_PENDING',
+        'DELIVERY_PENDING',
       ],
     },
     screenName: {
