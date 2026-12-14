@@ -165,7 +165,7 @@ app.get(['/uploads/*', '/api/uploads/*'], async (req, res, next) => {
   }
   // Try mirroring missing upload from Render Cloud and cache locally
   try {
-    const cloudUrl = `https://sachin24.onrender.com/uploads/${relPath}`;
+    const cloudUrl = `https://r4-r729.onrender.com/uploads/${relPath}`;
     const cloudRes = await fetch(cloudUrl);
     if (cloudRes.ok) {
       const buffer = Buffer.from(await cloudRes.arrayBuffer());
@@ -174,7 +174,7 @@ app.get(['/uploads/*', '/api/uploads/*'], async (req, res, next) => {
     }
   } catch (_) { }
   // High-availability CDN Fallback: Render ephemeral disk may not contain static git assets
-  const cdnUrl = `https://raw.githubusercontent.com/lodhi36/sachin24/main/uploads/${relPath}`;
+  const cdnUrl = `https://raw.githubusercontent.com/lodhi36/r4/main/uploads/${relPath}`;
   return res.redirect(302, cdnUrl);
 });
 
