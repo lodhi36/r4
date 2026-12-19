@@ -583,6 +583,10 @@ const UserSchema = new mongoose.Schema({
     type: String,
     default: '',
   },
+  drivingLicenseDocument: {
+    type: String,
+    default: '',
+  },
   upiId: {
     type: String,
     default: '',

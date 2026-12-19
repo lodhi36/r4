@@ -1,5 +1,5 @@
-# Base image
-FROM node:18-alpine
+# Base image (Debian slim for prebuilt sharp/native compatibility)
+FROM node:20-slim
 
 # Set working directory inside the container
 WORKDIR /app
@@ -7,14 +7,17 @@ WORKDIR /app
 # Copy package.json and package-lock.json
 COPY package*.json ./
 
-# Install project dependencies
-RUN npm install
+# Install production dependencies
+RUN npm install --omit=dev
 
 # Copy all other project files
 COPY . .
 
-# Expose the port your backend runs on (usually 5000 or 3000)
-# Make sure your server.js uses process.env.PORT
+# Ensure uploads directory exists
+RUN mkdir -p /app/uploads
+
+# Expose port (server.js uses process.env.PORT || 5000)
+ENV PORT=5000
 EXPOSE 5000
 
 # Command to run the application

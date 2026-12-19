@@ -241,7 +241,7 @@ const resolveOrderAudioSpec = ({ type, statusKey, role, channelId, sound }) => {
     return {
       event_type,
       sound_key: 'cancel',
-      channelId: 'supplier_cancel_channel_v1',
+      channelId: 'supplier_cancel_channel_v2',
       sound: 'order_cancel_tone',
       loop: 'false',
       stopLoop: normRole === 'supplier' ? 'true' : 'false',
@@ -251,7 +251,7 @@ const resolveOrderAudioSpec = ({ type, statusKey, role, channelId, sound }) => {
     return {
       event_type,
       sound_key: 'delivery',
-      channelId: 'delivery_request_channel_v1',
+      channelId: 'delivery_request_channel_v2',
       sound: 'delivery_request_tone',
       loop: 'false',
       stopLoop: 'false',
@@ -261,7 +261,7 @@ const resolveOrderAudioSpec = ({ type, statusKey, role, channelId, sound }) => {
     return {
       event_type,
       sound_key: 'rider_arrived',
-      channelId: 'rider_arrived_channel_v1',
+      channelId: 'rider_arrived_channel_v2',
       sound: 'rider_arrived_tone',
       loop: 'false',
       stopLoop: 'false',
@@ -271,7 +271,7 @@ const resolveOrderAudioSpec = ({ type, statusKey, role, channelId, sound }) => {
     return {
       event_type,
       sound_key: 'order_update',
-      channelId: 'order_update_channel_v1',
+      channelId: 'order_update_channel_v2',
       sound: 'order_update_tone',
       loop: 'false',
       stopLoop: 'false',
@@ -286,7 +286,7 @@ const resolveOrderAudioSpec = ({ type, statusKey, role, channelId, sound }) => {
     return {
       event_type,
       sound_key: 'confirm',
-      channelId: 'order_confirm_channel_v1',
+      channelId: 'order_confirm_channel_v2',
       sound: 'order_confirm_tone',
       loop: 'false',
       stopLoop: event_type === 'ORDER_ACCEPTED' && normRole === 'supplier' ? 'true' : 'false',
@@ -296,8 +296,8 @@ const resolveOrderAudioSpec = ({ type, statusKey, role, channelId, sound }) => {
   return {
     event_type,
     sound_key: sound && sound !== 'default' ? sound : 'order_update',
-    channelId: channelId || 'order_updates_channel_v1',
-    sound: sound || 'order_update_tone',
+    channelId: channelId || 'order_updates_channel_v3',
+    sound: sound || 'whats_ringtone',
     loop: 'false',
     stopLoop: 'false',
   };
@@ -421,7 +421,7 @@ const dispatchOrderEventNotification = async ({
             notificationId: String(notification._id),
             ...(isUrgentRequest ? { fullScreen: 'true' } : {}),
           },
-          { channelId: audioSpec.channelId, sound: audioSpec.sound, dataOnly: isUrgentRequest }
+          { channelId: audioSpec.channelId, sound: audioSpec.sound, dataOnly: true }
         );
       }
     } catch (fcmErr) {

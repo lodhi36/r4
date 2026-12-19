@@ -156,9 +156,17 @@ async function processCancellationSettlement(booking, options = {}) {
     riderCompensation = (hasAssignedRider && cancelledBy !== 'RIDER') ? 20 : 0;
   }
 
-  // The acceptance bonus is the rider's full ₹20 payment for an accepted order.
-  // Cancellation must not post a second rider credit.
+  // Strict Module 11 + User Rules:
+  // - Accept confirms ₹20 in rider's pocket (one-time per bookingId).
+  // - If User cancels after rider accepted: Rider keeps ₹20 (no supplier penalty).
+  // - If Supplier cancels after rider accepted: Supplier pays -₹20 penalty (once per bookingId),
+  //   and Rider receives ₹20 total (never doubled if ₹20 accept confirmation already exists).
+  // - If Rider cancels/denies: No ₹20 for rider, no penalty for supplier.
+  const Transaction = require('../models/Transaction');
+  const { getAuthoritativeWalletSummary } = require('./walletService');
+
   let riderPaidNow = false;
+  let riderTransactionId = null;
   let supplierPenaltyPaidNow = false;
   let supplierPenaltyTransactionId = null;
 
@@ -171,13 +179,114 @@ async function processCancellationSettlement(booking, options = {}) {
     cancelledBy === 'PARTNER'
   );
   const isCustomerCanceller = ['CUSTOMER', 'USER', 'CLIENT'].includes(cancelledBy);
+  const isRiderCanceller = ['RIDER', 'DRIVER', 'DELIVERY_PARTNER'].includes(cancelledBy);
   const supplierId = booking.restaurantId || booking.partnerId || booking.supplierId;
   const isPostAcceptanceCancellation =
     hasAssignedRider &&
-    Boolean(booking.riderId || booking.assignedRiderId || booking.acceptedBy?.riderId) &&
-    (isSupplierCanceller || isCustomerCanceller);
-  const shouldChargeSupplier = Boolean(supplierId && isPostAcceptanceCancellation);
-  riderCompensation = 0;
+    Boolean(booking.riderId || booking.assignedRiderId || booking.acceptedBy?.riderId);
+
+  // 1. If Rider cancelled after accept, reverse their ₹20 acceptance confirmation & do not pay them
+  if (isRiderCanceller && isPostAcceptanceCancellation && assignedRiderId) {
+    riderCompensation = 0;
+    try {
+      const bonusTx = await Transaction.findOne({
+        userId: String(assignedRiderId),
+        bookingId: orderIdStr,
+        type: 'order_accept_bonus',
+        status: 'completed',
+      }).lean();
+      if (bonusTx) {
+        await postOrderWalletTransaction({
+          userId: assignedRiderId,
+          bookingId: orderIdStr,
+          idempotencyKey: `rider_accept_reversal:${orderIdStr}:${assignedRiderId}`,
+          role: 'rider',
+          type: 'order_accept_reversal',
+          amount: -Math.abs(Number(bonusTx.amount) || 20),
+          description: `Order Cancelled by Rider - Acceptance ₹20 Reversed (#${orderIdStr.slice(-6)})`,
+          meta: { cancelledBy, reason: cancellationReason },
+        });
+      }
+      await getAuthoritativeWalletSummary({ userId: String(assignedRiderId), role: 'rider' }).catch(() => null);
+    } catch (revErr) {
+      console.error('❌ [RIDER REVERSAL ERROR]:', revErr.message);
+    }
+  }
+
+  // 2. If User or Supplier cancelled after Rider accepted, guarantee Rider gets ₹20 exactly once
+  const shouldGuaranteeRider20 = Boolean(
+    assignedRiderId &&
+    isPostAcceptanceCancellation &&
+    (isSupplierCanceller || isCustomerCanceller)
+  );
+
+  if (shouldGuaranteeRider20) {
+    riderCompensation = 20;
+    try {
+      const existingRiderCredits = await Transaction.find({
+        userId: String(assignedRiderId),
+        bookingId: orderIdStr,
+        type: { $in: ['order_accept_bonus', 'order_accept_reversal', 'cancellation_compensation'] },
+        status: 'completed',
+      }).lean();
+      let netCredited = 0;
+      let firstTxId = null;
+      for (const tx of existingRiderCredits) {
+        if (!firstTxId && tx._id) firstTxId = String(tx._id);
+        if (tx.type === 'order_accept_reversal') netCredited -= Math.abs(Number(tx.amount) || 0);
+        else netCredited += Math.abs(Number(tx.amount) || 0);
+      }
+
+      if (netCredited >= 20) {
+        // Rider already has ₹20 confirmed on accept — do NOT double credit
+        riderPaidNow = true;
+        riderTransactionId = firstTxId;
+      } else {
+        const compResult = await postOrderWalletTransaction({
+          userId: assignedRiderId,
+          bookingId: orderIdStr,
+          idempotencyKey: `rider_cancel_comp:${orderIdStr}:${assignedRiderId}`,
+          role: 'rider',
+          type: 'cancellation_compensation',
+          amount: 20,
+          description: isSupplierCanceller
+            ? `Store Cancelled After Accept - Compensation +₹20 (#${orderIdStr.slice(-6)})`
+            : `Order Cancelled After Accept - Guaranteed +₹20 (#${orderIdStr.slice(-6)})`,
+          meta: { compensation: 20, cancelledBy, supplierId },
+        });
+        riderTransactionId = compResult.transaction?._id ? String(compResult.transaction._id) : null;
+        riderPaidNow = true;
+      }
+
+      const riderSummary = await getAuthoritativeWalletSummary({ userId: String(assignedRiderId), role: 'rider' }).catch(() => null);
+      if (global.io && riderSummary) {
+        const riderWalletPayload = {
+          userId: String(assignedRiderId),
+          bookingId: orderIdStr,
+          orderId: orderIdStr,
+          isAuthoritativeTotal: true,
+          availableBalance: riderSummary.availableBalance,
+          pocketBalance: riderSummary.availableBalance,
+          walletBalance: riderSummary.availableBalance,
+          totalEarnings: riderSummary.totalEarnings,
+          earningsList: riderSummary.earningsList,
+          message: 'Order cancelled after accept: ₹20 confirmed in your pocket.',
+        };
+        global.io.to(`user_${assignedRiderId}`).emit('earnings_updated', riderWalletPayload);
+        global.io.to(`user_${assignedRiderId}`).emit('wallet_updated', riderWalletPayload);
+        global.io.to(`rider_${assignedRiderId}`).emit('earnings_updated', riderWalletPayload);
+        global.io.to(`rider_${assignedRiderId}`).emit('wallet_updated', riderWalletPayload);
+      }
+    } catch (riderErr) {
+      console.error('❌ [RIDER COMPENSATION ERROR]:', riderErr.message);
+      throw riderErr;
+    }
+  } else if (!isRiderCanceller) {
+    riderCompensation = 0;
+  }
+
+  // 3. Supplier ₹20 penalty ONLY when Supplier cancels after Rider accepted
+  const shouldChargeSupplier = Boolean(supplierId && isPostAcceptanceCancellation && isSupplierCanceller);
 
   if (shouldChargeSupplier) {
     try {
@@ -188,27 +297,38 @@ async function processCancellationSettlement(booking, options = {}) {
         role: 'supplier',
         type: 'cancellation_penalty',
         amount: -20,
-        description: 'Cancellation Penalty - Order Cancelled -₹20',
+        description: `Cancellation Penalty - Store Cancelled After Rider Accept -₹20 (#${orderIdStr.slice(-6)})`,
         meta: { penalty: 20, cancelledBy, assignedRiderId },
       });
       supplierPenaltyTransactionId = result.transaction?._id ? String(result.transaction._id) : null;
       supplierPenaltyPaidNow = true;
+      const suppSummary = await getAuthoritativeWalletSummary({ userId: String(supplierId), role: 'supplier' }).catch(() => null);
+      if (global.io) {
+        const suppPayload = {
+          supplierId: String(supplierId),
+          userId: String(supplierId),
+          penalty: 20,
+          orderId: orderIdStr,
+          bookingId: orderIdStr,
+          isAuthoritativeTotal: Boolean(suppSummary),
+          availableBalance: suppSummary?.availableBalance,
+          pocketBalance: suppSummary?.availableBalance,
+          walletBalance: suppSummary?.availableBalance,
+          totalEarnings: suppSummary?.totalEarnings,
+          message: 'Cancellation Penalty: ₹20 deducted (credited to rider).',
+          timestamp: new Date(),
+        };
+        global.io.to(`user_${supplierId}`).emit('supplier_cancellation_penalty', suppPayload);
+        global.io.to(`user_${supplierId}`).emit('wallet_updated', suppPayload);
+        global.io.to(`user_${supplierId}`).emit('earnings_updated', suppPayload);
+        global.io.to(`user:${supplierId}:supplier`).emit('supplier_cancellation_penalty', suppPayload);
+        global.io.to(`user:${supplierId}:supplier`).emit('wallet_updated', suppPayload);
+        global.io.to(`restaurant_${supplierId}`).emit('supplier_cancellation_penalty', suppPayload);
+        global.io.to(`supplier_${supplierId}`).emit('supplier_cancellation_penalty', suppPayload);
+        global.io.to(String(supplierId)).emit('supplier_cancellation_penalty', suppPayload);
+      }
       if (!result.duplicate) {
         console.log(`⚠️ [SUPPLIER PENALTY] Deducted ₹20 from supplier ${supplierId} for Order #${orderIdStr}`);
-        if (global.io) {
-          const suppPayload = {
-            supplierId,
-            penalty: 20,
-            orderId: orderIdStr,
-            message: 'Cancellation Penalty: ₹20 deducted.',
-            timestamp: new Date(),
-          };
-          global.io.to(`user:${supplierId}:supplier`).emit('supplier_cancellation_penalty', suppPayload);
-          global.io.to(`user:${supplierId}:supplier`).emit('wallet_updated', suppPayload);
-          global.io.to(`restaurant_${supplierId}`).emit('supplier_cancellation_penalty', suppPayload);
-          global.io.to(`supplier_${supplierId}`).emit('supplier_cancellation_penalty', suppPayload);
-          global.io.to(String(supplierId)).emit('supplier_cancellation_penalty', suppPayload);
-        }
       }
     } catch (suppErr) {
       console.error('❌ [SUPPLIER PENALTY ERROR]:', suppErr.message);
@@ -235,7 +355,7 @@ async function processCancellationSettlement(booking, options = {}) {
     supplierPenaltyDeducted: booking.supplierPenaltyDeducted || supplierPenaltyPaidNow,
     supplierPenaltyAmount: supplierPenaltyPaidNow ? 20 : (booking.supplierPenaltyAmount || 0),
     distanceKmTraveled,
-    ledgerTransactionId: null,
+    ledgerTransactionId: riderTransactionId,
     supplierPenaltyTransactionId,
   };
 

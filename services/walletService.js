@@ -131,7 +131,14 @@ function computeBookingEarningForRole(booking, isRider) {
     if (directRider > 0) return roundCurrency(directRider);
     const fee = toSafeNumber(booking.deliveryFee, 0);
     if (fee > 0) return roundCurrency(fee);
-    return roundCurrency(toSafeNumber(booking.price, 0));
+    const tripPay = toSafeNumber(booking.totalTripPay || booking.deliveryCharge || booking.estimatedEarning, 0);
+    if (tripPay > 0) return roundCurrency(tripPay);
+    const price = toSafeNumber(booking.price || booking.totalAmount, 0);
+    const subtotal = toSafeNumber(booking.subtotal, 0);
+    if (price > subtotal && subtotal > 0) {
+      return roundCurrency(Math.max(20, price - subtotal));
+    }
+    return 20;
   }
 
   // Supplier / Restaurant earning
@@ -283,12 +290,15 @@ async function getAuthoritativeWalletSummary({
         'deposit',
         'partner_deposit',
         'wallet_recharge',
+        'order_accept_bonus',
+        'order_accept_reversal',
         'cancellation_compensation',
         'cancellation_penalty',
       ],
     },
   })
     .select('type amount bookingId description createdAt referenceId idempotencyKey')
+    .sort({ createdAt: 1 })
     .lean();
   if (session) txFind = txFind.session(session);
 
@@ -300,11 +310,14 @@ async function getAuthoritativeWalletSummary({
   // Strictly deduplicate delivered bookings by bookingId / _id so an order is never counted twice
   const seenKeys = new Set();
   const deliveredBookings = [];
+  const deliveredBookingIds = new Set();
   for (const b of rawBookings) {
     const k = String(b.bookingId || b._id);
     if (!seenKeys.has(k)) {
       seenKeys.add(k);
       deliveredBookings.push(b);
+      if (b.bookingId) deliveredBookingIds.add(String(b.bookingId));
+      if (b._id) deliveredBookingIds.add(String(b._id));
     }
   }
 
@@ -312,18 +325,64 @@ async function getAuthoritativeWalletSummary({
   let totalBonuses = 0;
   let totalCompensation = 0;
   let totalPenalty = 0;
+  const acceptBonusNetByBooking = new Map();
+  const seenCompBookings = new Set();
+  const seenPenaltyBookings = new Set();
+
   for (const tx of ledgerTxs) {
-    const amt = Math.abs(toSafeNumber(tx.amount, 0));
+    const rawAmt = toSafeNumber(tx.amount, 0);
+    const bKey = String(tx.bookingId || tx.referenceId || '');
     if (tx.type === 'order_accept_bonus') {
-      totalBonuses += amt;
+      if (bKey) {
+        const prev = acceptBonusNetByBooking.get(bKey) || 0;
+        // Never allow duplicate positive accept bonus on the same bookingId
+        if (prev <= 0) {
+          acceptBonusNetByBooking.set(bKey, roundCurrency(prev + Math.abs(rawAmt)));
+        }
+      } else {
+        totalBonuses += Math.abs(rawAmt);
+      }
+    } else if (tx.type === 'order_accept_reversal') {
+      if (bKey) {
+        const prev = acceptBonusNetByBooking.get(bKey) || 0;
+        acceptBonusNetByBooking.set(bKey, roundCurrency(Math.max(0, prev - Math.abs(rawAmt))));
+      } else {
+        totalBonuses = Math.max(0, totalBonuses - Math.abs(rawAmt));
+      }
     } else if (tx.type === 'cancellation_compensation') {
-      totalCompensation += amt;
+      if (bKey) {
+        if (seenCompBookings.has(bKey)) continue;
+        seenCompBookings.add(bKey);
+      }
+      totalCompensation += Math.abs(rawAmt);
     } else if (tx.type === 'cancellation_penalty') {
-      totalPenalty += amt;
+      if (bKey) {
+        if (seenPenaltyBookings.has(bKey)) continue;
+        seenPenaltyBookings.add(bKey);
+      }
+      totalPenalty += Math.abs(rawAmt);
     } else {
-      totalDeposited += amt;
+      totalDeposited += Math.abs(rawAmt);
     }
   }
+
+  // Only count active un-completed accept bonuses separately; for completed orders
+  // the ₹20 accept confirmation is part of the delivery fee so an order is never paid twice.
+  const activeAcceptBonuses = [];
+  if (isRider) {
+    for (const [bKey, netAmt] of acceptBonusNetByBooking.entries()) {
+      if (netAmt <= 0) continue;
+      if (deliveredBookingIds.has(bKey)) continue;
+      // Avoid double credit if cancellation compensation was also posted on same order
+      if (seenCompBookings.has(bKey)) continue;
+      totalBonuses += netAmt;
+      const matchingTx = ledgerTxs.find((t) => t.type === 'order_accept_bonus' && String(t.bookingId || t.referenceId || '') === bKey);
+      if (matchingTx) {
+        activeAcceptBonuses.push({ ...matchingTx, netAmount: netAmt });
+      }
+    }
+  }
+  totalBonuses = roundCurrency(totalBonuses);
 
   let approvedWithdrawn = 0;
   let pendingWithdrawn = 0;
@@ -418,10 +477,56 @@ async function getAuthoritativeWalletSummary({
     });
   }
 
+  const seenNormalizedBonus = new Set();
+  const seenNormalizedComp = new Set();
+  const seenNormalizedPenalty = new Set();
+
+  for (const tx of activeAcceptBonuses) {
+    const bookingId = String(tx.bookingId || tx.referenceId || tx._id || '');
+    if (bookingId && seenNormalizedBonus.has(bookingId)) continue;
+    if (bookingId) seenNormalizedBonus.add(bookingId);
+    const amount = Math.abs(toSafeNumber(tx.netAmount ?? tx.amount, 0));
+    if (!amount) continue;
+    const eventTs = tx.createdAt || new Date();
+    const dateKey = getIstDateKey(eventTs);
+    const timeStr = getIstTimeLabel(eventTs);
+    if (dateKey === dailyRange.startKey) summary.daily.amount += amount;
+    if (dateKey >= weeklyRange.startKey && dateKey <= weeklyRange.endKey) summary.weekly.amount += amount;
+    if (dateKey >= monthlyRange.startKey && dateKey <= monthlyRange.endKey) summary.monthly.amount += amount;
+    normalizedEarnings.push({
+      id: tx.idempotencyKey || tx.referenceId || String(tx._id),
+      bookingId,
+      serviceName: 'Order Accept Confirmation (₹20)',
+      description: tx.description || 'Order Accept Confirmation (+₹20)',
+      date: dateKey,
+      time: timeStr,
+      price: amount,
+      netEarning: amount,
+      customerName: 'Accepted Order',
+      restaurantName: '',
+      status: 'ACCEPTED',
+      isOrderAcceptBonus: true,
+      isCancellationCompensation: false,
+      isCancellationPenalty: false,
+      cancellationCompensation: 0,
+      cancellationPenalty: 0,
+      createdAt: eventTs,
+    });
+  }
+
   for (const tx of ledgerTxs) {
     if (!['cancellation_compensation', 'cancellation_penalty'].includes(tx.type)) continue;
     if (tx.type === 'cancellation_compensation' && !isRider) continue;
     if (tx.type === 'cancellation_penalty' && isRider) continue;
+
+    const bookingId = String(tx.bookingId || tx.referenceId || tx._id || '');
+    if (tx.type === 'cancellation_compensation') {
+      if (bookingId && (seenNormalizedComp.has(bookingId) || deliveredBookingIds.has(bookingId))) continue;
+      if (bookingId) seenNormalizedComp.add(bookingId);
+    } else if (tx.type === 'cancellation_penalty') {
+      if (bookingId && seenNormalizedPenalty.has(bookingId)) continue;
+      if (bookingId) seenNormalizedPenalty.add(bookingId);
+    }
 
     const rawAmount = toSafeNumber(tx.amount, 0);
     const amount = tx.type === 'cancellation_penalty'
@@ -432,12 +537,9 @@ async function getAuthoritativeWalletSummary({
     const eventTs = tx.createdAt || new Date();
     const dateKey = getIstDateKey(eventTs);
     const timeStr = getIstTimeLabel(eventTs);
-    const bookingId = String(tx.bookingId || tx.referenceId || tx._id || '');
-    const serviceName = tx.type === 'order_accept_bonus'
-      ? 'Order Accept Bonus'
-      : tx.type === 'cancellation_penalty'
-        ? 'Cancellation Penalty'
-        : 'Cancellation Penalty Compensation';
+    const serviceName = tx.type === 'cancellation_penalty'
+      ? 'Cancellation Penalty'
+      : 'Cancellation Penalty Compensation';
     const description = tx.description || serviceName;
 
     if (dateKey === dailyRange.startKey) {
@@ -461,8 +563,8 @@ async function getAuthoritativeWalletSummary({
       netEarning: amount,
       customerName: serviceName,
       restaurantName: '',
-      status: tx.type === 'order_accept_bonus' ? 'ACCEPTED' : 'CANCELLED',
-      isOrderAcceptBonus: tx.type === 'order_accept_bonus',
+      status: 'CANCELLED',
+      isOrderAcceptBonus: false,
       isCancellationCompensation: tx.type === 'cancellation_compensation',
       isCancellationPenalty: tx.type === 'cancellation_penalty',
       cancellationCompensation: tx.type === 'cancellation_compensation' ? amount : 0,

@@ -7,16 +7,17 @@
 'use strict';
 
 const mongoose = require('mongoose');
-const Booking  = require('../models/Booking');
-const User     = require('../models/User');
+const Booking = require('../models/Booking');
+const User = require('../models/User');
 const { redactDropLocationForRider } = require('../utils/redactUtils');
 const cacheService = require('./cacheService');
 
 const RIDER_REQUEST_TIMEOUT_MS = 30 * 1000;
-const LOCATION_STALE_MS        = 30 * 60 * 1000; // 30 minutes
-const INITIAL_PICKUP_RADIUS_KM = 1.5;
-const MAX_PICKUP_RADIUS_KM     = 5.0;
-const MAX_DROP_DISTANCE_KM     = 5.0;
+const LOCATION_STALE_MS = 30 * 60 * 1000; // 30 minutes
+const INITIAL_PICKUP_RADIUS_KM = 1.0;
+const MID_PICKUP_RADIUS_KM = 1.5;
+const MAX_PICKUP_RADIUS_KM = 2.0;
+const MAX_DROP_DISTANCE_KM = 5.0;
 
 let _onlineRiders = null;
 let _io = null;
@@ -39,9 +40,9 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   const a =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos(lat1 * (Math.PI / 180)) *
-      Math.cos(lat2 * (Math.PI / 180)) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
+    Math.cos(lat2 * (Math.PI / 180)) *
+    Math.sin(dLon / 2) *
+    Math.sin(dLon / 2);
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
@@ -52,7 +53,7 @@ function getDropDistanceKm(booking) {
   const dropLon = Number(booking.customerLongitude || booking.destinationLongitude || booking.longitude || 0);
 
   if ([pickupLat, pickupLon, dropLat, dropLon].every(Number.isFinite) &&
-      pickupLat !== 0 && pickupLon !== 0 && dropLat !== 0 && dropLon !== 0) {
+    pickupLat !== 0 && pickupLon !== 0 && dropLat !== 0 && dropLon !== 0) {
     return haversineKm(pickupLat, pickupLon, dropLat, dropLon);
   }
 
@@ -92,7 +93,7 @@ function clearDelayedRiderSearch(bookingId) {
   for (const [key, handle] of delayedSearchTimeouts.entries()) {
     if (key === idStr || String(key) === idStr) {
       console.log(`🛑 [RIDER_SEARCH] Cleared delayed rider search timer for ${key}`);
-      try { clearTimeout(handle); } catch (_) {}
+      try { clearTimeout(handle); } catch (_) { }
       delayedSearchTimeouts.delete(key);
     }
   }
@@ -145,6 +146,93 @@ function scheduleDelayedRiderSearch(bookingId, delayMs = 18000) {
   delayedSearchTimeouts.set(bookingId, handle);
 }
 
+async function emitAuthoritativeRiderWallet(riderId, message = '') {
+  if (!riderId) return;
+  try {
+    const walletService = require('./walletService');
+    const summary = await walletService.getAuthoritativeWalletSummary({
+      userId: String(riderId),
+      role: 'rider',
+    });
+    if (_io && summary) {
+      const payload = {
+        userId: String(riderId),
+        riderId: String(riderId),
+        isAuthoritativeTotal: true,
+        availableBalance: summary.availableBalance,
+        pocketBalance: summary.availableBalance,
+        walletBalance: summary.availableBalance,
+        totalEarnings: summary.totalEarnings,
+        todaysEarnings: summary.todaysEarnings,
+        completedServicesCount: summary.completedServicesCount,
+        earningsList: summary.earningsList,
+        ...(message ? { message } : {}),
+      };
+      _io.to(`user_${riderId}`).emit('earnings_updated', payload);
+      _io.to(`user_${riderId}`).emit('wallet_updated', payload);
+      _io.to(`rider_${riderId}`).emit('earnings_updated', payload);
+      _io.to(`rider_${riderId}`).emit('wallet_updated', payload);
+    }
+  } catch (err) {
+    console.warn('[emitAuthoritativeRiderWallet WARN]', err?.message);
+  }
+}
+
+async function getTodayRiderOrderCountMap(riderIds = []) {
+  const counts = new Map();
+  if (!Array.isArray(riderIds) || riderIds.length === 0) return counts;
+  try {
+    const kolkataStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const startOfTodayIst = new Date(`${kolkataStr}T00:00:00+05:30`);
+    const agg = await Booking.aggregate([
+      {
+        $match: {
+          riderId: { $in: riderIds.map(String) },
+          createdAt: { $gte: startOfTodayIst },
+          status: {
+            $nin: [
+              'CANCELLED',
+              'CANCELLED_BY_CUSTOMER',
+              'CANCELLED_BY_RESTAURANT',
+              'RESTAURANT_DECLINED',
+              'TIMEOUT',
+              'EXPIRED',
+            ],
+          },
+        },
+      },
+      { $group: { _id: '$riderId', count: { $sum: 1 } } },
+    ]);
+    for (const row of agg) {
+      if (row && row._id) counts.set(String(row._id), Number(row.count) || 0);
+    }
+  } catch (err) {
+    console.warn('[getTodayRiderOrderCountMap WARN]', err?.message);
+  }
+  return counts;
+}
+
+function compareRiderCandidates(a, b) {
+  // 1. Nearest distance first (tie within 1 meter = 0.001 km)
+  if (Math.abs(a.distKm - b.distKm) > 0.001) {
+    return a.distKm - b.distKm;
+  }
+  // 2. Higher rating first
+  const ratingA = Number(a.rating) || 4.9;
+  const ratingB = Number(b.rating) || 4.9;
+  if (Math.abs(ratingB - ratingA) > 0.001) {
+    return ratingB - ratingA;
+  }
+  // 3. Fewer orders today first
+  const ordA = Number(a.todayOrders) || 0;
+  const ordB = Number(b.todayOrders) || 0;
+  if (ordA !== ordB) {
+    return ordA - ordB;
+  }
+  // 4. Random tie-breaker if everything else is equal
+  return (a.randTie || 0) - (b.randTie || 0);
+}
+
 function emitToRider(riderId, eventName, payload) {
   if (!_io || !riderId) return;
   const riderIdStr = riderId.toString();
@@ -153,14 +241,14 @@ function emitToRider(riderId, eventName, payload) {
     console.log(`[emitToRider] Skipping emit to offline rider ${riderIdStr}`);
     return;
   }
-  
+
   // ⚡ ULTRA-FAST INSTANT RIDER EMISSION:
   // Emit to all canonical target rooms so rider receives the event under all circumstances
   const targetRooms = new Set(['rider_' + riderIdStr, 'user_' + riderIdStr, riderIdStr]);
   if (r && r.socketId) {
     targetRooms.add(r.socketId);
   }
-  
+
   for (const rm of targetRooms) {
     _io.to(rm).emit(eventName, payload);
   }
@@ -193,52 +281,52 @@ function buildRequestPayload(booking, distKm) {
   ) || 'Store Location';
 
   return {
-    bookingId:            booking.bookingId || (booking._id && booking._id.toString()),
-    orderId:              booking.bookingId || (booking._id && booking._id.toString()),
-    restaurantId:         booking.restaurantId || booking.partnerId || '',
-    supplierId:           booking.supplierId || booking.restaurantId || booking.partnerId || '',
-    categoryName:         categoryName,
+    bookingId: booking.bookingId || (booking._id && booking._id.toString()),
+    orderId: booking.bookingId || (booking._id && booking._id.toString()),
+    restaurantId: booking.restaurantId || booking.partnerId || '',
+    supplierId: booking.supplierId || booking.restaurantId || booking.partnerId || '',
+    categoryName: categoryName,
     businessCategoryName: categoryName,
-    supplierCategory:     booking.supplierCategory || categoryName,
-    categoryId:           booking.categoryId || null,
-    restaurantName:       booking.restaurantName || 'Restaurant',
-    restaurantPhone:      booking.restaurantPhone || '',
-    pickupAddress:        pickupAddress,
-    pickupLatitude:       pLat || null,
-    pickupLongitude:      pLon || null,
-    supplierBusinessAddress:   pickupAddress,
-    supplierBusinessLatitude:  pLat || null,
+    supplierCategory: booking.supplierCategory || categoryName,
+    categoryId: booking.categoryId || null,
+    restaurantName: booking.restaurantName || 'Restaurant',
+    restaurantPhone: booking.restaurantPhone || '',
+    pickupAddress: pickupAddress,
+    pickupLatitude: pLat || null,
+    pickupLongitude: pLon || null,
+    supplierBusinessAddress: pickupAddress,
+    supplierBusinessLatitude: pLat || null,
     supplierBusinessLongitude: pLon || null,
-    destinationAddress:   '',
-    destinationLatitude:  null,
+    destinationAddress: '',
+    destinationLatitude: null,
     destinationLongitude: null,
-    customerAddress:      '',
-    customerLatitude:     null,
-    customerLongitude:    null,
-    customerName:         '',
-    customerPhone:        '',
-    distanceKm:           parseFloat(distKm.toFixed(1)),
-    pickupDistanceKm:     parseFloat(distKm.toFixed(1)),
-    dropDistanceKm:       realDropDist,
-    etaMinutes:           eta,
-    estimatedEarning:     earningInfo.totalEarning,
-    baseTripPay:          earningInfo.baseTripPay,
-    rainSurgeAmount:      earningInfo.rainSurgeAmount,
-    isRainSurge:          earningInfo.isRainSurge,
-    totalTripPay:         earningInfo.totalEarning,
-    totalAmount:          booking.totalAmount || booking.price || 0,
-    items:                items,
-    cartItems:            items,
-    restaurantPhoto:      booking.restaurantPhoto || (booking.restaurantPhotos && booking.restaurantPhotos[0]) || '',
-    restaurantPhotos:     booking.restaurantPhotos && booking.restaurantPhotos.length ? booking.restaurantPhotos : (booking.restaurantPhoto ? [booking.restaurantPhoto] : []),
-    paymentMethod:        booking.paymentMethod || 'cash',
-    paymentStatus:        booking.paymentStatus || 'PENDING',
-    prepStartedAt:        booking.prepStartedAt || null,
-    prepEndsAt:           booking.prepEndsAt || null,
-    preparationTime:      booking.preparationTime || 15,
-    status:               booking.status || 'PREPARING',
-    requestedAt:          new Date().toISOString(),
-    timeoutMs:            null,
+    customerAddress: '',
+    customerLatitude: null,
+    customerLongitude: null,
+    customerName: '',
+    customerPhone: '',
+    distanceKm: parseFloat(distKm.toFixed(1)),
+    pickupDistanceKm: parseFloat(distKm.toFixed(1)),
+    dropDistanceKm: realDropDist,
+    etaMinutes: eta,
+    estimatedEarning: earningInfo.totalEarning,
+    baseTripPay: earningInfo.baseTripPay,
+    rainSurgeAmount: earningInfo.rainSurgeAmount,
+    isRainSurge: earningInfo.isRainSurge,
+    totalTripPay: earningInfo.totalEarning,
+    totalAmount: booking.totalAmount || booking.price || 0,
+    items: items,
+    cartItems: items,
+    restaurantPhoto: booking.restaurantPhoto || (booking.restaurantPhotos && booking.restaurantPhotos[0]) || '',
+    restaurantPhotos: booking.restaurantPhotos && booking.restaurantPhotos.length ? booking.restaurantPhotos : (booking.restaurantPhoto ? [booking.restaurantPhoto] : []),
+    paymentMethod: booking.paymentMethod || 'cash',
+    paymentStatus: booking.paymentStatus || 'PENDING',
+    prepStartedAt: booking.prepStartedAt || null,
+    prepEndsAt: booking.prepEndsAt || null,
+    preparationTime: booking.preparationTime || 15,
+    status: booking.status || 'PREPARING',
+    requestedAt: new Date().toISOString(),
+    timeoutMs: RIDER_REQUEST_TIMEOUT_MS,
   };
 }
 
@@ -247,7 +335,7 @@ function clearBookingTimeout(bookingId) {
   const idStr = String(bookingId);
   for (const [key, handle] of activeTimeouts.entries()) {
     if (key === idStr || String(key) === idStr) {
-      try { clearTimeout(handle); } catch (_) {}
+      try { clearTimeout(handle); } catch (_) { }
       activeTimeouts.delete(key);
     }
   }
@@ -322,7 +410,7 @@ async function findAndDispatchNearestRider(bookingId) {
           booking.restaurantPhotos = restoUser.photos;
         }
       }
-    } catch (_) {}
+    } catch (_) { }
   }
 
   // 2. Resolve Real Customer Details
@@ -360,7 +448,7 @@ async function findAndDispatchNearestRider(bookingId) {
           }
         }
       }
-    } catch (_) {}
+    } catch (_) { }
   }
 
   const cancelledStatuses = ['CANCELLED', 'CANCELLED_BY_CUSTOMER', 'CANCELLED_BY_RESTAURANT', 'RESTAURANT_DECLINED'];
@@ -387,29 +475,32 @@ async function findAndDispatchNearestRider(bookingId) {
   console.log('[RIDER_SEARCH] Restaurant: ' + (booking.restaurantName || 'N/A') + ' (' + restaurantLat + ', ' + restaurantLon + ')');
   console.log('[RIDER_SEARCH] Online riders in memory: ' + _onlineRiders.size);
 
-  // Query DB for online riders (Open Location Model — NO zone filters)
+  // Query DB for online & free riders (Open Location Model — NO zone filters)
   const dbRiders = await User.find({
     role: { $in: ['delivery_partner', 'rider', 'provider'] },
     isSuspended: { $ne: true },
     rider_status: { $ne: 'offline' },
     isOnline: true,
-  }).select('_id name phoneNumber latitude longitude rider_status isOnline isAvailable approvalStatus lastSeen riderLiveTracking').lean();
+    isAvailable: { $ne: false },
+  }).select('_id name phoneNumber latitude longitude rider_status isOnline isAvailable approvalStatus lastSeen riderLiveTracking rating').lean();
 
-  console.log('[RIDER_SEARCH] Found ' + dbRiders.length + ' online riders in DB');
+  console.log('[RIDER_SEARCH] Found ' + dbRiders.length + ' online free riders in DB');
 
   // ⚡ BULK FETCH: Get all busy rider IDs in ONE query (fixes N+1 problem)
-  // Only consider deliveries updated within the last 2 hours to avoid stale/abandoned test orders permanently blocking riders
   const busyCutoff = new Date(Date.now() - 2 * 60 * 60 * 1000);
   const dbRiderIds = dbRiders.map(r => r._id.toString());
-  const busyBookings = await Booking.find({
-    $or: [
-      { riderId: { $in: dbRiderIds } },
-      { providerId: { $in: dbRiderIds } },
-    ],
-    deliveryStatus: { $in: ['RIDER_ASSIGNED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'RIDER_AT_RESTAURANT'] },
-    status: { $nin: ['COMPLETED', 'DELIVERED', 'CANCELLED', 'CANCELLED_BY_CUSTOMER', 'CANCELLED_BY_RESTAURANT', 'RESTAURANT_DECLINED', 'TIMEOUT', 'EXPIRED'] },
-    updatedAt: { $gte: busyCutoff },
-  }).select('riderId providerId status deliveryStatus updatedAt').lean();
+  const [busyBookings, todayOrdersMap] = await Promise.all([
+    Booking.find({
+      $or: [
+        { riderId: { $in: dbRiderIds } },
+        { providerId: { $in: dbRiderIds } },
+      ],
+      deliveryStatus: { $in: ['RIDER_ASSIGNED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'RIDER_AT_RESTAURANT'] },
+      status: { $nin: ['COMPLETED', 'DELIVERED', 'CANCELLED', 'CANCELLED_BY_CUSTOMER', 'CANCELLED_BY_RESTAURANT', 'RESTAURANT_DECLINED', 'TIMEOUT', 'EXPIRED'] },
+      updatedAt: { $gte: busyCutoff },
+    }).select('riderId providerId status deliveryStatus updatedAt').lean(),
+    getTodayRiderOrderCountMap(dbRiderIds),
+  ]);
   const busyRiderIds = new Set();
   busyBookings.forEach(b => {
     if (b.riderId) busyRiderIds.add(b.riderId.toString());
@@ -423,9 +514,9 @@ async function findAndDispatchNearestRider(bookingId) {
     const dbRider = dbRiders[i];
     const riderIdStr = dbRider._id.toString();
 
-    // Skip riders who are marked offline in DB
-    if (dbRider.rider_status === 'offline' || dbRider.isOnline === false) {
-      console.log('[RIDER_SEARCH] Skip ' + riderIdStr + ' (' + dbRider.name + ') - offline in DB');
+    // Skip riders who are marked offline or unavailable in DB
+    if (dbRider.rider_status === 'offline' || dbRider.isOnline === false || dbRider.isAvailable === false) {
+      console.log('[RIDER_SEARCH] Skip ' + riderIdStr + ' (' + dbRider.name + ') - offline or busy in DB');
       continue;
     }
 
@@ -435,7 +526,7 @@ async function findAndDispatchNearestRider(bookingId) {
       continue;
     }
 
-    // 1 Time Only Request Rule (Requirement: "deliveprtner keps br bar request mat send karo 1 time only one request same keps")
+    // 1 Time Only Request Rule
     const alreadyDispatched = _dispatchedRidersMap.get(booking.bookingId || bookingId) || new Set();
     if (alreadyDispatched.has(riderIdStr)) {
       console.log('[RIDER_SEARCH] Skip ' + riderIdStr + ' - already received request for ' + (booking.bookingId || bookingId) + ' (1 time only)');
@@ -495,39 +586,59 @@ async function findAndDispatchNearestRider(bookingId) {
       name: dbRider.name || 'Rider',
       phone: dbRider.phoneNumber || '',
       distKm,
+      rating: Number(dbRider.rating) || 4.9,
+      todayOrders: todayOrdersMap.get(riderIdStr) || 0,
+      randTie: Math.random(),
     });
-    console.log('[RIDER_SEARCH] ✅ CANDIDATE: ' + (dbRider.name || riderIdStr) + ' - ' + distKm.toFixed(2) + ' km');
+    console.log('[RIDER_SEARCH] ✅ CANDIDATE: ' + (dbRider.name || riderIdStr) + ' - ' + distKm.toFixed(2) + ' km, rating=' + (Number(dbRider.rating) || 4.9) + ', todayOrders=' + (todayOrdersMap.get(riderIdStr) || 0));
   }
 
-  candidates.sort(function(a, b) { return a.distKm - b.distKm; });
+  candidates.sort(compareRiderCandidates);
 
-  // Keep trying eligible riders within 1 km first; only use the 1.5 km fallback
-  // after every available rider in the initial radius has accepted or been skipped.
-  const initialCandidates = candidates.filter((candidate) => candidate.distKm <= INITIAL_PICKUP_RADIUS_KM);
-  const fallbackCandidates = candidates.filter((candidate) =>
-    candidate.distKm > INITIAL_PICKUP_RADIUS_KM && candidate.distKm <= MAX_PICKUP_RADIUS_KM
-  );
-  const eligibleCandidate = initialCandidates[0] || fallbackCandidates[0] || null;
+  // Strict 1.0 km -> 1.5 km -> 2.0 km tiered pickup search
+  const tier1Candidates = candidates.filter((c) => c.distKm <= INITIAL_PICKUP_RADIUS_KM);
+  const tier2Candidates = candidates.filter((c) => c.distKm > INITIAL_PICKUP_RADIUS_KM && c.distKm <= MID_PICKUP_RADIUS_KM);
+  const tier3Candidates = candidates.filter((c) => c.distKm > MID_PICKUP_RADIUS_KM && c.distKm <= MAX_PICKUP_RADIUS_KM);
+  const eligibleCandidate = tier1Candidates[0] || tier2Candidates[0] || tier3Candidates[0] || null;
   if (eligibleCandidate) {
-    console.log(`[RIDER_SEARCH] 🎯 Nearest eligible rider: ${eligibleCandidate.name} (${eligibleCandidate.distKm.toFixed(2)} km away)`);
+    console.log(`[RIDER_SEARCH] 🎯 Nearest eligible rider: ${eligibleCandidate.name} (${eligibleCandidate.distKm.toFixed(2)} km away, rating=${eligibleCandidate.rating}, todayOrders=${eligibleCandidate.todayOrders})`);
   }
 
   if (!eligibleCandidate) {
     console.log(`[RIDER_SEARCH] No eligible riders within ${MAX_PICKUP_RADIUS_KM} km. Setting SEARCHING_FOR_RIDER.`);
-    await Booking.findOneAndUpdate({ bookingId }, { deliveryStatus: 'SEARCHING_FOR_RIDER', pendingRiderId: null });
-    if (_io && booking.restaurantId) {
-      _io.to('user_' + booking.restaurantId).emit('RIDER_SEARCH_STATUS', {
-        bookingId,
-        deliveryStatus: 'SEARCHING_FOR_RIDER',
-        message: 'नज़दीक में कोई Rider उपलब्ध नहीं — जैसे ही कोई Rider online होगा, request जाएगी।',
-      });
+    await Booking.findOneAndUpdate({ _id: booking._id }, { deliveryStatus: 'SEARCHING_FOR_RIDER', pendingRiderId: null });
+    const noRiderPayload = {
+      bookingId: canonicalBId,
+      orderId: canonicalBId,
+      rideId: canonicalBId,
+      deliveryStatus: 'SEARCHING_FOR_RIDER',
+      noRidersAvailable: true,
+      searchRadiusKm: MAX_PICKUP_RADIUS_KM,
+      message: `${MAX_PICKUP_RADIUS_KM} किमी के दायरे में अभी कोई डिलीवरी पार्टनर उपलब्ध नहीं है। नया राइडर ऑनलाइन आते ही ऑर्डर भेजा जाएगा, या आप चाहें तो ऑर्डर कैंसिल कर सकते हैं।`,
+    };
+    if (_io) {
+      if (booking.restaurantId) {
+        _io.to('user_' + booking.restaurantId).emit('RIDER_SEARCH_STATUS', {
+          ...noRiderPayload,
+          message: `${MAX_PICKUP_RADIUS_KM} किमी के अंदर कोई Rider उपलब्ध नहीं — जैसे ही कोई Rider online होगा, request जाएगी।`,
+        });
+      }
+      if (booking.customerId) {
+        _io.to('user_' + booking.customerId).emit('RIDER_SEARCH_STATUS', noRiderPayload);
+        _io.to('user_' + booking.customerId).emit('NO_RIDER_AVAILABLE', noRiderPayload);
+        _io.to('user_' + booking.customerId).emit('order_status_updated', noRiderPayload);
+      }
+      _io.to('booking_' + canonicalBId).emit('RIDER_SEARCH_STATUS', noRiderPayload);
+      _io.to('booking_' + canonicalBId).emit('NO_RIDER_AVAILABLE', noRiderPayload);
     }
     return;
   }
 
   const nearest = eligibleCandidate;
-  if (nearest.distKm > INITIAL_PICKUP_RADIUS_KM) {
-    console.log(`[RIDER_SEARCH] Initial 1 km search exhausted; expanding pickup search to ${MAX_PICKUP_RADIUS_KM} km.`);
+  if (nearest.distKm > MID_PICKUP_RADIUS_KM) {
+    console.log(`[RIDER_SEARCH] 1.0 km & 1.5 km search exhausted; expanding pickup search to ${MAX_PICKUP_RADIUS_KM} km.`);
+  } else if (nearest.distKm > INITIAL_PICKUP_RADIUS_KM) {
+    console.log(`[RIDER_SEARCH] 1.0 km search exhausted; expanding pickup search to ${MID_PICKUP_RADIUS_KM} km.`);
   }
   console.log('[RIDER_SEARCH] 🎯 Dispatching to nearest: ' + nearest.name + ' (' + nearest.riderId + ') - ' + nearest.distKm.toFixed(2) + ' km');
 
@@ -576,13 +687,13 @@ async function findAndDispatchNearestRider(bookingId) {
           bookingId: String(payload.rideId),
           orderId: String(payload.rideId),
           rideId: String(payload.rideId),
-          channelId: 'delivery_request_channel_v1',
+          channelId: 'delivery_request_channel_v2',
           sound: 'delivery_request_tone',
           fullScreen: 'true',
         },
         {
           dataOnly: true,
-          channelId: 'delivery_request_channel_v1',
+          channelId: 'delivery_request_channel_v2',
           sound: 'delivery_request_tone',
         }
       );
@@ -602,7 +713,7 @@ async function findAndDispatchNearestRider(bookingId) {
   clearBookingTimeout(bookingId);
   if (bIdStr) clearBookingTimeout(bIdStr);
 
-  // Set 45s timer for rider acceptance. If rider doesn't respond, retry next nearest rider
+  // Set 30s timer for rider acceptance. If rider doesn't respond, retry next nearest rider
   const timeoutHandle = setTimeout(async () => {
     activeTimeouts.delete(bKey);
     if (bIdStr) activeTimeouts.delete(bIdStr);
@@ -622,7 +733,7 @@ async function findAndDispatchNearestRider(bookingId) {
         return;
       }
 
-      console.log(`[RIDER_TIMEOUT] ⏱️ Rider ${nearest.riderId} timed out for ${bKey}. Retrying next eligible partner.`);
+      console.log(`[RIDER_TIMEOUT] ⏱️ Rider ${nearest.riderId} timed out (30s) for ${bKey}. Retrying next eligible partner.`);
       await Booking.findOneAndUpdate({ _id: check._id }, {
         $addToSet: { rejectedRiders: nearest.riderId.toString() },
         pendingRiderId: null,
@@ -633,7 +744,7 @@ async function findAndDispatchNearestRider(bookingId) {
     } catch (tErr) {
       console.error('[RIDER_TIMEOUT] Error during timeout transition:', tErr);
     }
-  }, 45000);
+  }, RIDER_REQUEST_TIMEOUT_MS);
 
   activeTimeouts.set(bKey, timeoutHandle);
   if (bIdStr) activeTimeouts.set(bIdStr, timeoutHandle);
@@ -829,7 +940,24 @@ async function riderAcceptDelivery(bookingId, riderId, passedLat, passedLon) {
   if (updated.bookingId) clearBookingTimeout(updated.bookingId);
   if (updated._id) clearBookingTimeout(updated._id.toString());
 
-  // NOTE: Do NOT credit an extra 'order_accept_bonus' on accept — rider earns the order's actual delivery fee upon completion.
+  // Confirm ₹20 in rider's pocket immediately upon accept (idempotent per bookingId + riderId)
+  try {
+    const { postOrderWalletTransaction } = require('./walletService');
+    const acceptOrderId = String(updated.bookingId || bookingId);
+    await postOrderWalletTransaction({
+      userId: riderId.toString(),
+      bookingId: acceptOrderId,
+      idempotencyKey: `rider_accept_confirm:${acceptOrderId}:${riderId}`,
+      role: 'rider',
+      type: 'order_accept_bonus',
+      amount: 20,
+      description: `Order Acceptance Confirmed (+₹20) (#${acceptOrderId.slice(-6)})`,
+      meta: { event: 'RIDER_ACCEPT', riderId: riderId.toString() },
+    });
+    await emitAuthoritativeRiderWallet(riderId.toString(), 'Order accepted: ₹20 confirmed in your pocket.');
+  } catch (walletErr) {
+    console.error('[RIDER_ACCEPT WALLET ERROR]:', walletErr?.message);
+  }
 
   try {
     const userUpdate = { isAvailable: false };
@@ -847,7 +975,7 @@ async function riderAcceptDelivery(bookingId, riderId, passedLat, passedLon) {
         location: (riderLat && riderLon) ? { latitude: riderLat, longitude: riderLon } : existingMem.location,
       });
     }
-  } catch (e) {}
+  } catch (e) { }
 
   console.log(`🛵 [RIDER_ACCEPT] Booking ${bookingId} assigned to ${riderName} (${riderId})`);
 
@@ -1009,7 +1137,7 @@ async function riderAcceptDelivery(bookingId, riderId, passedLat, passedLon) {
           title: '🛵 Delivery Partner Assigned!',
           text: `${riderName || 'Delivery Partner'} नियुक्त हो गए हैं और उन्होंने आपका Order #${shortAccId} स्वीकार कर लिया है।`,
           ioInstance: _io,
-        }).catch(() => {});
+        }).catch(() => { });
       }
       if (suppId) {
         dispatchOrderEventNotification({
@@ -1023,7 +1151,7 @@ async function riderAcceptDelivery(bookingId, riderId, passedLat, passedLon) {
           title: '🛵 Delivery Partner Assigned',
           text: `${riderName || 'Delivery Partner'} assigned to Order #${shortAccId}.`,
           ioInstance: _io,
-        }).catch(() => {});
+        }).catch(() => { });
       }
       if (rIdStr) {
         dispatchOrderEventNotification({
@@ -1037,9 +1165,9 @@ async function riderAcceptDelivery(bookingId, riderId, passedLat, passedLon) {
           title: '✅ Order Accepted Successfully',
           text: `Order Accepted Successfully! Head to ${storeLabel} for Order #${shortAccId}.`,
           ioInstance: _io,
-        }).catch(() => {});
+        }).catch(() => { });
       }
-    } catch (_) {}
+    } catch (_) { }
   }
 
   return {
@@ -1059,39 +1187,111 @@ async function riderRejectDelivery(bookingId, riderId, reason = 'Rider Declined'
 
   clearBookingTimeout(bookingId);
 
+  const existingBefore = await Booking.findOne({
+    $or: [
+      { bookingId: String(bookingId) },
+      { rideId: String(bookingId) },
+      ...(mongoose.Types.ObjectId.isValid(bookingId) ? [{ _id: bookingId }] : []),
+    ],
+  }).lean();
+  if (!existingBefore) return { success: false, message: 'Booking not found' };
+
+  const riderIdStr = String(riderId);
+  const canonicalBId = String(existingBefore.bookingId || bookingId);
+  const wasAssignedToThisRider = Boolean(
+    String(existingBefore.riderId || '') === riderIdStr ||
+    String(existingBefore.assignedRiderId || '') === riderIdStr ||
+    String(existingBefore.acceptedBy?.riderId || '') === riderIdStr
+  );
+
+  // If this was a post-accept denial, reverse any ₹20 acceptance confirmation & free rider availability
+  if (wasAssignedToThisRider) {
+    try {
+      const Transaction = require('../models/Transaction');
+      const { postOrderWalletTransaction } = require('./walletService');
+      const existingBonus = await Transaction.findOne({
+        userId: riderIdStr,
+        bookingId: canonicalBId,
+        type: 'order_accept_bonus',
+        status: 'completed',
+      }).lean();
+      if (existingBonus) {
+        await postOrderWalletTransaction({
+          userId: riderIdStr,
+          bookingId: canonicalBId,
+          idempotencyKey: `rider_accept_reversal:${canonicalBId}:${riderIdStr}`,
+          role: 'rider',
+          type: 'order_accept_reversal',
+          amount: -Math.abs(Number(existingBonus.amount) || 20),
+          description: `Order Denied After Accept - Acceptance ₹20 Reversed (#${canonicalBId.slice(-6)})`,
+          meta: { event: 'RIDER_DENY', reason: reason || 'Rider Denied' },
+        });
+        await emitAuthoritativeRiderWallet(riderIdStr, 'Order denied: ₹20 acceptance amount reversed.');
+      }
+    } catch (revErr) {
+      console.error('[RIDER_DENY WALLET REVERSAL ERROR]:', revErr?.message);
+    }
+
+    try {
+      await User.findByIdAndUpdate(riderIdStr, { isAvailable: true });
+      if (_onlineRiders) {
+        const mem = _onlineRiders.get(riderIdStr);
+        if (mem) {
+          mem.isAvailable = true;
+          _onlineRiders.set(riderIdStr, mem);
+        }
+      }
+    } catch (_) { }
+  }
+
   let riderName = 'Rider';
   try {
-    const rUser = await User.findById(riderId).select('name username').lean();
+    const rUser = await User.findById(riderIdStr).select('name username').lean();
     if (rUser) riderName = rUser.name || rUser.username || 'Rider';
-  } catch (_) {}
+  } catch (_) { }
 
   const declineEntry = {
-    riderId: riderId.toString(),
+    riderId: riderIdStr,
     riderName: riderName,
-    status: 'DECLINED',
+    status: wasAssignedToThisRider ? 'DENIED_AFTER_ACCEPT' : 'DECLINED',
     timestamp: new Date(),
     reason: reason || 'Rider Declined',
   };
 
+  const resetSet = {
+    riderId: null,
+    assignedRiderId: null,
+    riderName: null,
+    riderPhone: null,
+    riderPhoto: null,
+    providerId: null,
+    providerName: null,
+    providerPhone: null,
+    acceptedBy: null,
+    rider: null,
+    riderStatus: 'NONE',
+    deliveryStatus: 'SEARCHING_FOR_RIDER',
+    pendingRiderId: null,
+  };
+  if (wasAssignedToThisRider) {
+    resetSet.acceptedAt = null;
+    resetSet.assignedAt = null;
+    resetSet.riderAssignedAt = null;
+    const prevStage = String(existingBefore.orderStage || '').toLowerCase();
+    if (['assigned', 'going_to_store', 'reached_store'].includes(prevStage)) {
+      resetSet.orderStage = 'none';
+    }
+    const prevStatus = String(existingBefore.status || '').toUpperCase();
+    if (['RIDER_ASSIGNED', 'PROVIDER_ACCEPTED', 'REACHED_RESTAURANT', 'RIDER_AT_RESTAURANT'].includes(prevStatus)) {
+      resetSet.status = existingBefore.orderReadyAt || existingBefore.foodReadyAt ? 'FOOD_READY' : 'PREPARING';
+    }
+  }
+
   const updated = await Booking.findOneAndUpdate(
-    { $or: [{ bookingId }, { _id: mongoose.Types.ObjectId.isValid(bookingId) ? bookingId : null }] },
+    { _id: existingBefore._id },
     {
-      $set: {
-        riderId: null,
-        riderName: null,
-        riderPhone: null,
-        providerId: null,
-        providerName: null,
-        providerPhone: null,
-        acceptedBy: null,
-        'acceptedBy.riderId': null,
-        'acceptedBy.riderName': null,
-        'acceptedBy.riderPhone': null,
-        'acceptedBy.riderLocation': null,
-        deliveryStatus: 'SEARCHING_FOR_RIDER',
-        pendingRiderId: null,
-      },
-      $addToSet: { rejectedRiders: riderId.toString() },
+      $set: resetSet,
+      $addToSet: { rejectedRiders: riderIdStr },
       $push: { declineHistory: declineEntry },
     },
     { new: true }
@@ -1102,13 +1302,14 @@ async function riderRejectDelivery(bookingId, riderId, reason = 'Rider Declined'
   if (_io) {
     const searchPayload = {
       bookingId: updated.bookingId,
+      orderId: updated.bookingId,
       rideId: updated.bookingId,
       deliveryStatus: 'SEARCHING_FOR_RIDER',
       riderId: null,
       riderName: null,
       riderPhone: null,
       acceptedBy: null,
-      message: 'नया डिलीवरी साथी खोज रहे हैं...',
+      message: 'नया राइडर ढूँढा जा रहा है...',
       booking: {
         ...(updated.toObject ? updated.toObject() : updated),
         riderId: null,
@@ -1122,13 +1323,28 @@ async function riderRejectDelivery(bookingId, riderId, reason = 'Rider Declined'
       _io.to('user_' + updated.customerId).emit('order_status_updated', searchPayload);
       _io.to('user_' + updated.customerId).emit('RIDER_SEARCH_STATUS', searchPayload);
     }
+    const suppRoomId = updated.supplierId || updated.restaurantId;
+    if (suppRoomId) {
+      _io.to('user_' + suppRoomId).emit('order_status_updated', searchPayload);
+      _io.to('user_' + suppRoomId).emit('RIDER_SEARCH_STATUS', searchPayload);
+      _io.to('restaurant_' + suppRoomId).emit('order_status_updated', searchPayload);
+      _io.to('supplier_' + suppRoomId).emit('order_status_updated', searchPayload);
+    }
     _io.to('booking_' + updated.bookingId).emit('order_status_updated', searchPayload);
+    _io.to('booking_' + updated.bookingId).emit('RIDER_SEARCH_STATUS', searchPayload);
   }
 
-  console.log(`[RIDER_REJECT] Rider ${riderId} (${riderName}) rejected ${bookingId}. Saved to declineHistory. Searching next eligible candidate.`);
-  setImmediate(function() { findAndDispatchNearestRider(bookingId); });
+  console.log(`[${wasAssignedToThisRider ? 'RIDER_DENY' : 'RIDER_REJECT'}] Rider ${riderIdStr} (${riderName}) ${wasAssignedToThisRider ? 'denied after accept' : 'declined'} ${canonicalBId}. Searching next eligible candidate.`);
+  setImmediate(function () { findAndDispatchNearestRider(canonicalBId); });
 
-  return { success: true, message: 'Rejection recorded in decline history. Searching next rider.', declineHistory: updated.declineHistory };
+  return {
+    success: true,
+    deniedAfterAccept: wasAssignedToThisRider,
+    message: wasAssignedToThisRider
+      ? 'Order denied with ₹0 penalty. Reassigning to next partner.'
+      : 'Rejection recorded in decline history. Searching next rider.',
+    declineHistory: updated.declineHistory,
+  };
 }
 
 async function retrySearchingOrders(newRiderId) {
@@ -1150,8 +1366,8 @@ async function retrySearchingOrders(newRiderId) {
     for (let i = 0; i < pendingOrders.length; i++) {
       const order = pendingOrders[i];
       if (!(order.rejectedRiders || []).includes(newRiderId.toString())) {
-        (function(bId) {
-          setTimeout(function() { findAndDispatchNearestRider(bId); }, 500 * (i + 1));
+        (function (bId) {
+          setTimeout(function () { findAndDispatchNearestRider(bId); }, 500 * (i + 1));
         })(order.bookingId);
       }
     }
@@ -1186,7 +1402,7 @@ async function notifyRiderFoodReady(booking) {
     console.log('[ORDER_READY] Notified rider ' + booking.riderId + ' for ' + bId);
   } else {
     console.log('[ORDER_READY] No rider for ' + bId + '. Triggering search.');
-    setImmediate(function() { findAndDispatchNearestRider(bId); });
+    setImmediate(function () { findAndDispatchNearestRider(bId); });
   }
 }
 
@@ -1225,6 +1441,9 @@ function buildTransferRequestPayload(booking, riderDistKm) {
   return {
     isTransfer: true,
     isTransferRequest: true,
+    isPickedUp: true,
+    orderPickedUp: true,
+    pickupStatusLabel: 'Order Already Picked Up',
     transferStatus: booking.transferStatus || 'TRANSFER_REQUESTED',
     transferReason: booking.transferReason || 'Vehicle Breakdown',
     transferDetails: booking.transferDetails || '',
@@ -1232,7 +1451,8 @@ function buildTransferRequestPayload(booking, riderDistKm) {
     originalRiderId: booking.originalRiderId,
     originalRiderName: booking.originalRiderName || 'Delivery Partner',
     originalRiderPhone: booking.originalRiderPhone || '',
-    
+    originalRiderPhoto: booking.originalRiderPhoto || booking.riderPhoto || '',
+
     bookingId: booking.bookingId || (booking._id && booking._id.toString()),
     orderId: booking.bookingId || (booking._id && booking._id.toString()),
     restaurantId: booking.restaurantId || '',
@@ -1272,8 +1492,12 @@ function buildTransferRequestPayload(booking, riderDistKm) {
     items: items,
     cartItems: items,
     status: booking.status || 'OUT_FOR_DELIVERY',
+    deliveryStatus: booking.deliveryStatus || 'OUT_FOR_DELIVERY',
+    riderStatus: booking.riderStatus || 'OUT_FOR_DELIVERY',
+    orderStage: booking.orderStage || 'picked_up',
     requestedAt: new Date().toISOString(),
-    message: `🔄 Order Handover: ${booking.originalRiderName || 'Partner'} needs delivery handover due to ${booking.transferReason || 'Breakdown'}`,
+    timeoutMs: RIDER_REQUEST_TIMEOUT_MS,
+    message: `🔄 Order Already Picked Up: ${booking.originalRiderName || 'Partner'} needs handover (${booking.transferReason || 'Emergency'})`,
   };
 }
 
@@ -1353,17 +1577,22 @@ async function requestOrderTransfer({ bookingId, riderId, reason, transferLocati
 
   let riderA = null;
   try {
-    riderA = await User.findById(riderId).select('name phoneNumber phone').lean();
-  } catch (_) {}
+    riderA = await User.findById(riderId).select('name username phoneNumber phone profilePicture avatar image').lean();
+  } catch (_) { }
 
-  const origName = riderA?.name || booking.riderName || 'Original Delivery Partner';
+  const origName = riderA?.name || riderA?.username || booking.riderName || 'Original Delivery Partner';
   const origPhone = riderA?.phoneNumber || riderA?.phone || booking.riderPhone || '';
+  const origPhoto = riderA?.profilePicture || riderA?.avatar || riderA?.image || booking.riderPhoto || '';
 
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
   const expiresAt = new Date(Date.now() + TRANSFER_POLICY.otpExpiryMinutes * 60 * 1000);
 
+  // Keep order assigned to original rider AND keep picked status until Rider B accepts
   booking.transferStatus = 'TRANSFER_REQUESTED';
-  booking.deliveryStatus = 'TRANSFER_REQUESTED';
+  booking.riderId = riderId.toString();
+  booking.riderName = origName;
+  booking.riderPhone = origPhone;
+  booking.riderPhoto = origPhoto;
   booking.transferReason = reason || 'Vehicle Breakdown';
   booking.transferDetails = details || '';
   booking.transferLocation = {
@@ -1376,6 +1605,7 @@ async function requestOrderTransfer({ bookingId, riderId, reason, transferLocati
   booking.originalRiderId = riderId.toString();
   booking.originalRiderName = origName;
   booking.originalRiderPhone = origPhone;
+  booking.originalRiderPhoto = origPhoto;
   booking.transferOtp = otp;
   booking.transferOtpExpiresAt = expiresAt;
   booking.transferRiderId = null;
@@ -1476,18 +1706,22 @@ async function findAndDispatchTransferRider(bookingId, transferLocation, exclude
       isSuspended: { $ne: true },
       rider_status: { $ne: 'offline' },
       isOnline: true,
+      isAvailable: { $ne: false },
       ...(excludeObjId ? { _id: { $ne: excludeObjId } } : {}),
-    }).select('_id name phoneNumber latitude longitude rider_status isOnline isAvailable approvalStatus profilePicture').lean();
+    }).select('_id name phoneNumber latitude longitude rider_status isOnline isAvailable approvalStatus profilePicture rating').lean();
 
     const dbRiderIds = dbRiders.map(r => r._id.toString());
-    const busyBookings = await Booking.find({
-      $or: [
-        { riderId: { $in: dbRiderIds } },
-        { providerId: { $in: dbRiderIds } },
-      ],
-      deliveryStatus: { $in: ['RIDER_ASSIGNED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'RIDER_AT_RESTAURANT', 'TRANSFER_ACCEPTED_PENDING_HANDOVER'] },
-      status: { $nin: ['COMPLETED', 'DELIVERED', 'CANCELLED', 'CANCELLED_BY_CUSTOMER', 'CANCELLED_BY_RESTAURANT', 'RESTAURANT_DECLINED'] },
-    }).select('riderId providerId').lean();
+    const [busyBookings, todayOrdersMap] = await Promise.all([
+      Booking.find({
+        $or: [
+          { riderId: { $in: dbRiderIds } },
+          { providerId: { $in: dbRiderIds } },
+        ],
+        deliveryStatus: { $in: ['RIDER_ASSIGNED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'RIDER_AT_RESTAURANT'] },
+        status: { $nin: ['COMPLETED', 'DELIVERED', 'CANCELLED', 'CANCELLED_BY_CUSTOMER', 'CANCELLED_BY_RESTAURANT', 'RESTAURANT_DECLINED'] },
+      }).select('riderId providerId').lean(),
+      getTodayRiderOrderCountMap(dbRiderIds),
+    ]);
 
     const busyRiderIds = new Set();
     busyBookings.forEach(b => {
@@ -1501,7 +1735,7 @@ async function findAndDispatchTransferRider(bookingId, transferLocation, exclude
       const rId = r._id.toString();
 
       if (rId === excludeRiderId?.toString()) continue;
-      if (r.rider_status === 'offline' || r.isOnline === false) continue;
+      if (r.rider_status === 'offline' || r.isOnline === false || r.isAvailable === false) continue;
       if ((booking.rejectedRiders || []).includes(rId)) continue;
 
       const mem = _onlineRiders ? _onlineRiders.get(rId) : null;
@@ -1520,20 +1754,29 @@ async function findAndDispatchTransferRider(bookingId, transferLocation, exclude
           name: r.name || 'Delivery Partner',
           phone: r.phoneNumber || '',
           distKm,
+          rating: Number(r.rating) || 4.9,
+          todayOrders: todayOrdersMap.get(rId) || 0,
+          randTie: Math.random(),
         });
       }
     }
 
-    candidates.sort((a, b) => a.distKm - b.distKm);
+    candidates.sort(compareRiderCandidates);
 
     if (candidates.length === 0) {
-      console.log(`[TRANSFER_SEARCH] No eligible candidates within ${TRANSFER_POLICY.maxHandoverSearchRadiusKm}km for handover of ${bookingId}`);
+      console.log(`[TRANSFER_SEARCH] No eligible candidates within ${TRANSFER_POLICY.maxHandoverSearchRadiusKm}km for handover of ${bookingId}. Order remains with original rider.`);
+      booking.transferStatus = 'NONE';
+      booking.pendingRiderId = null;
+      await booking.save();
       if (booking.originalRiderId) {
-        emitToRider(booking.originalRiderId, 'TRANSFER_SEARCH_UPDATE', {
-          bookingId,
-          status: 'SEARCHING',
-          message: 'आस-पास के राइडर्स ढूंढे जा रहे हैं...',
-        });
+        const noTransferPayload = {
+          bookingId: booking.bookingId || bookingId,
+          status: 'NO_PARTNER_AVAILABLE',
+          transferStatus: 'NONE',
+          message: 'आस-पास कोई राइडर उपलब्ध नहीं है / किसी ने ट्रांसफ़र स्वीकार नहीं किया। ऑर्डर अभी भी आपके नाम पर है, कृपया डिलीवरी पूरी करें।',
+        };
+        emitToRider(booking.originalRiderId, 'TRANSFER_SEARCH_UPDATE', noTransferPayload);
+        emitToRider(booking.originalRiderId, 'TRANSFER_NO_PARTNER_FOUND', noTransferPayload);
       }
       return;
     }
@@ -1547,7 +1790,6 @@ async function findAndDispatchTransferRider(bookingId, transferLocation, exclude
     const payload = buildTransferRequestPayload(booking, nearest.distKm);
 
     emitToRider(nearest.riderId, 'DELIVERY_REQUEST', payload);
-    emitToRider(nearest.riderId, 'new_booking_request', payload);
     emitToRider(nearest.riderId, 'TRANSFER_DELIVERY_REQUEST', payload);
 
     clearBookingTimeout(bookingId);
@@ -1578,7 +1820,7 @@ async function findAndDispatchTransferRider(bookingId, transferLocation, exclude
   }
 }
 
-// 3. Rider B Accepts Transfer Request
+// 3. Rider B Accepts Transfer Request (Immediate atomic ownership transfer, status stays PICKED_UP / OUT_FOR_DELIVERY)
 async function acceptOrderTransfer({ bookingId, riderId, latitude, longitude }) {
   if (!bookingId || !riderId) {
     return { success: false, message: 'bookingId and riderId are required' };
@@ -1586,6 +1828,7 @@ async function acceptOrderTransfer({ bookingId, riderId, latitude, longitude }) 
 
   clearBookingTimeout(bookingId);
 
+  const riderIdStr = String(riderId);
   let booking = await Booking.findOne({
     $or: [{ bookingId }, { _id: mongoose.Types.ObjectId.isValid(bookingId) ? bookingId : null }],
   });
@@ -1594,96 +1837,262 @@ async function acceptOrderTransfer({ bookingId, riderId, latitude, longitude }) 
     return { success: false, message: 'Booking not found' };
   }
 
-  if (booking.transferStatus === 'TRANSFER_ACCEPTED_PENDING_HANDOVER' && booking.transferRiderId && booking.transferRiderId !== riderId.toString()) {
+  if (booking.transferStatus === 'TRANSFER_COMPLETED' && booking.riderId && String(booking.riderId) !== riderIdStr) {
     return { success: false, alreadyTaken: true, message: 'This transfer was already accepted by another partner.' };
   }
 
   let riderB = null;
   try {
-    riderB = await User.findById(riderId).lean();
-  } catch (_) {}
+    riderB = await User.findById(riderIdStr).lean();
+  } catch (_) { }
 
   const rName = riderB?.name || riderB?.username || 'Delivery Partner';
   const rPhone = riderB?.phoneNumber || riderB?.phone || '';
-  const rPhoto = riderB?.profilePicture || riderB?.avatar || '';
+  const rPhoto = riderB?.profilePicture || riderB?.avatar || riderB?.image || '';
+  const rVehicle = riderB?.vehicleNumber || riderB?.vehicle_number || 'Bike';
+  const rVehicleType = riderB?.vehicleType || 'Bike';
+  const rRating = Number(riderB?.rating) || 4.9;
 
   const rLat = Number(latitude || riderB?.latitude || 0);
   const rLon = Number(longitude || riderB?.longitude || 0);
   const hLat = Number(booking.transferLocation?.latitude || 0);
   const hLon = Number(booking.transferLocation?.longitude || 0);
 
-  const distToHandover = (rLat && rLon && hLat && hLon) ? haversineKm(rLat, rLon, hLat, hLon) : 1.2;
+  const distToHandover = (rLat && rLon && hLat && hLon) ? haversineKm(rLat, rLon, hLat, hLon) : 1.0;
   const eta = etaMinutes(distToHandover);
 
-  booking.transferStatus = 'TRANSFER_ACCEPTED_PENDING_HANDOVER';
-  booking.deliveryStatus = 'TRANSFER_ACCEPTED_PENDING_HANDOVER';
-  booking.status = 'TRANSFER_ACCEPTED_PENDING_HANDOVER';
-  booking.transferRiderId = riderId.toString();
-  booking.transferRiderName = rName;
-  booking.transferRiderPhone = rPhone;
-  booking.transferRiderPhoto = rPhoto;
-  booking.pendingRiderId = null;
+  const prevRiderId = String(booking.originalRiderId || booking.riderId || '');
+  const prevRiderName = booking.originalRiderName || booking.riderName || 'Delivery Partner';
+  const prevRiderPhone = booking.originalRiderPhone || booking.riderPhone || '';
+  const prevRiderPhoto = booking.originalRiderPhoto || booking.riderPhoto || '';
 
-  await booking.save();
+  const riderBObj = {
+    _id: riderIdStr,
+    id: riderIdStr,
+    riderId: riderIdStr,
+    name: rName,
+    phone: rPhone,
+    phoneNumber: rPhone,
+    photo: rPhoto,
+    profilePicture: rPhoto,
+    vehicleNumber: rVehicle,
+    vehicleType: rVehicleType,
+    rating: rRating,
+    latitude: rLat,
+    longitude: rLon,
+    location: { latitude: rLat, longitude: rLon },
+  };
 
-  console.log(`[TRANSFER_ACCEPT] ✅ Rider B (${rName}, ${riderId}) accepted transfer for Order ${booking.bookingId}. Handover in progress.`);
+  // Atomic swap to Rider B while preserving PICKED_UP / OUT_FOR_DELIVERY status (NEVER pending)
+  const keptStage = ['going_to_customer', 'reached_customer'].includes(String(booking.orderStage || '').toLowerCase())
+    ? booking.orderStage
+    : 'picked_up';
+  const keptStatus = ['REACHED_CUSTOMER'].includes(String(booking.status || '').toUpperCase())
+    ? 'REACHED_CUSTOMER'
+    : 'OUT_FOR_DELIVERY';
 
+  const swapped = await Booking.findOneAndUpdate(
+    {
+      _id: booking._id,
+      $or: [
+        { transferStatus: 'TRANSFER_REQUESTED' },
+        { riderId: riderIdStr },
+      ],
+    },
+    {
+      $set: {
+        previousRiderId: prevRiderId || null,
+        riderId: riderIdStr,
+        assignedRiderId: riderIdStr,
+        riderName: rName,
+        riderPhone: rPhone,
+        riderPhoto: rPhoto,
+        riderVehicleNumber: rVehicle,
+        riderVehicleType: rVehicleType,
+        riderRating: rRating,
+        rider: riderBObj,
+        acceptedBy: riderBObj,
+        transferRiderId: riderIdStr,
+        transferRiderName: rName,
+        transferRiderPhone: rPhone,
+        transferRiderPhoto: rPhoto,
+        transferStatus: 'TRANSFER_COMPLETED',
+        status: keptStatus,
+        deliveryStatus: 'OUT_FOR_DELIVERY',
+        riderStatus: 'OUT_FOR_DELIVERY',
+        orderStage: keptStage,
+        transferOtpVerifiedAt: new Date(),
+        pendingRiderId: null,
+      },
+      $push: {
+        transferHistory: {
+          transferId: `TRF-${Date.now()}`,
+          previousRiderId: prevRiderId,
+          previousRiderName: prevRiderName,
+          previousRiderPhone: prevRiderPhone,
+          nextRiderId: riderIdStr,
+          nextRiderName: rName,
+          nextRiderPhone: rPhone,
+          transferTime: new Date(),
+          transferReason: booking.transferReason || 'Emergency Transfer',
+          transferDetails: booking.transferDetails || '',
+          nextRiderAcceptedTime: new Date(),
+          transferLocation: booking.transferLocation || {},
+          otpVerifiedAt: new Date(),
+          status: 'COMPLETED',
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!swapped) {
+    return { success: false, alreadyTaken: true, message: 'This transfer was already accepted by another partner.' };
+  }
+  booking = swapped;
+
+  console.log(`[TRANSFER_ACCEPT] ✅ Instant transfer complete for Order ${booking.bookingId}: Rider A (${prevRiderId}) -> Rider B (${rName}, ${riderIdStr}) [status=${booking.status}]`);
+
+  // Free Rider A & lock Rider B
   try {
-    await User.findByIdAndUpdate(riderId, { isAvailable: false });
-    if (_onlineRiders) {
-      const mem = _onlineRiders.get(riderId.toString());
-      if (mem) {
-        mem.isAvailable = false;
-        _onlineRiders.set(riderId.toString(), mem);
+    if (prevRiderId && prevRiderId !== riderIdStr) {
+      await User.findByIdAndUpdate(prevRiderId, { isAvailable: true });
+      if (_onlineRiders && _onlineRiders.has(prevRiderId)) {
+        const memA = _onlineRiders.get(prevRiderId);
+        memA.isAvailable = true;
+        _onlineRiders.set(prevRiderId, memA);
       }
     }
-  } catch (_) {}
+    await User.findByIdAndUpdate(riderIdStr, { isAvailable: false });
+    if (_onlineRiders && _onlineRiders.has(riderIdStr)) {
+      const memB = _onlineRiders.get(riderIdStr);
+      memB.isAvailable = false;
+      _onlineRiders.set(riderIdStr, memB);
+    }
+  } catch (_) { }
 
-  // 1. Notify Rider A (Show Rider B arriving + OTP to share)
-  if (booking.originalRiderId) {
-    emitToRider(booking.originalRiderId, 'TRANSFER_ACCEPTED', {
+  // Move ₹20 accept confirmation from Rider A -> Rider B cleanly (no double credit on order)
+  try {
+    const Transaction = require('../models/Transaction');
+    const { postOrderWalletTransaction } = require('./walletService');
+    const bRef = String(booking.bookingId || bookingId);
+    if (prevRiderId && prevRiderId !== riderIdStr) {
+      const bonusA = await Transaction.findOne({
+        userId: prevRiderId,
+        bookingId: bRef,
+        type: 'order_accept_bonus',
+        status: 'completed',
+      }).lean();
+      if (bonusA) {
+        await postOrderWalletTransaction({
+          userId: prevRiderId,
+          bookingId: bRef,
+          idempotencyKey: `rider_accept_reversal:${bRef}:${prevRiderId}`,
+          role: 'rider',
+          type: 'order_accept_reversal',
+          amount: -Math.abs(Number(bonusA.amount) || 20),
+          description: `Order Transferred Out - ₹20 moved to new rider (#${bRef.slice(-6)})`,
+          meta: { transferredTo: riderIdStr },
+        });
+        await emitAuthoritativeRiderWallet(prevRiderId, 'Order transferred to another partner.');
+      }
+    }
+    await postOrderWalletTransaction({
+      userId: riderIdStr,
+      bookingId: bRef,
+      idempotencyKey: `rider_accept_confirm:${bRef}:${riderIdStr}`,
+      role: 'rider',
+      type: 'order_accept_bonus',
+      amount: 20,
+      description: `Transferred Order Accepted (+₹20) (#${bRef.slice(-6)})`,
+      meta: { transferredFrom: prevRiderId },
+    });
+    await emitAuthoritativeRiderWallet(riderIdStr, 'Transfer accepted: ₹20 confirmed in your pocket.');
+  } catch (wErr) {
+    console.warn('[TRANSFER WALLET SYNC WARN]:', wErr?.message);
+  }
+
+  // 1. Notify Rider A so order disappears immediately from Rider A's screen
+  if (prevRiderId && prevRiderId !== riderIdStr) {
+    const transferredOutPayload = {
       bookingId: booking.bookingId,
-      transferRiderId: riderId.toString(),
+      orderId: booking.bookingId,
+      rideId: booking.bookingId,
+      transferRiderId: riderIdStr,
       transferRiderName: rName,
       transferRiderPhone: rPhone,
       transferRiderPhoto: rPhoto,
       etaMinutes: eta,
       distKm: parseFloat(distToHandover.toFixed(1)),
-      transferOtp: booking.transferOtp,
       handoverLocation: booking.transferLocation,
-      message: `पार्टनर ${rName} ने ट्रांसफर स्वीकार किया। वे ${eta} मिनट में पहुंच रहे हैं। कृपया हैंडओवर OTP साझा करें।`,
-    });
+      penalty: 0,
+      penaltyText: '₹0 PENALTY',
+      message: `पार्टनर ${rName} ने ऑर्डर स्वीकार कर लिया है। यह ऑर्डर अब नए राइडर को ट्रांसफ़र हो गया है।`,
+    };
+    emitToRider(prevRiderId, 'TRANSFER_COMPLETED', transferredOutPayload);
+    emitToRider(prevRiderId, 'ORDER_TRANSFERRED', transferredOutPayload);
   }
 
-  // 2. Notify Rider B (Navigate to Handover Point)
-  emitToRider(riderId.toString(), 'TRANSFER_CONFIRMED', {
+  // 2. Notify Rider B with full booking & PICKED_UP/OUT_FOR_DELIVERY state
+  emitToRider(riderIdStr, 'TRANSFER_CONFIRMED', {
     bookingId: booking.bookingId,
-    originalRiderId: booking.originalRiderId,
-    originalRiderName: booking.originalRiderName,
-    originalRiderPhone: booking.originalRiderPhone,
+    originalRiderId: prevRiderId,
+    originalRiderName: prevRiderName,
+    originalRiderPhone: prevRiderPhone,
+    originalRiderPhoto: prevRiderPhoto,
     handoverLocation: booking.transferLocation,
     transferReason: booking.transferReason,
-    status: 'TRANSFER_ACCEPTED_PENDING_HANDOVER',
-    message: `हैंडओवर पॉइंट पर पहुंचें और पार्टनर से 4-अंकीय OTP प्राप्त करें।`,
+    status: keptStatus,
+    deliveryStatus: 'OUT_FOR_DELIVERY',
+    orderStage: keptStage,
+    isPickedUp: true,
+    booking,
+    message: 'ऑर्डर ट्रांसफ़र कन्फर्म! ऑर्डर पहले से पिक हो चुका है — कृपया ग्राहक को डिलीवर करें।',
+  });
+  emitToRider(riderIdStr, 'DELIVERY_ASSIGNED', {
+    bookingId: booking.bookingId,
+    booking,
+    status: keptStatus,
+    orderStage: keptStage,
+    isTransferHandover: true,
+    message: 'ट्रांसफ़र ऑर्डर आपको असाइन हो गया है (Picked Up)।',
   });
 
   // 3. Notify Customer
   if (_io && booking.customerId) {
     _io.to('user_' + booking.customerId).emit('order_status_updated', {
       bookingId: booking.bookingId,
-      transferStatus: 'TRANSFER_ACCEPTED_PENDING_HANDOVER',
-      transferRiderName: rName,
-      message: `नया डिलीवरी पार्टनर ${rName} मूल राइडर से आर्डर लेने पहुंच रहा है।`,
+      status: keptStatus,
+      deliveryStatus: 'OUT_FOR_DELIVERY',
+      orderStage: keptStage,
+      riderId: riderIdStr,
+      riderName: rName,
+      riderPhone: rPhone,
+      riderPhoto: rPhoto,
+      transferStatus: 'TRANSFER_COMPLETED',
+      message: `नए डिलीवरी पार्टनर ${rName} को आपका ऑर्डर सौंप दिया गया है और वे डिलीवरी के लिए आ रहे हैं।`,
+    });
+    _io.to('user_' + booking.customerId).emit('RIDER_ASSIGNED', {
+      bookingId: booking.bookingId,
+      riderId: riderIdStr,
+      riderName: rName,
+      riderPhone: rPhone,
+      riderPhoto: rPhoto,
     });
   }
 
   // 4. Notify Restaurant / Supplier
-  if (_io && booking.restaurantId) {
-    _io.to('user_' + booking.restaurantId).emit('ORDER_UPDATED', {
+  const suppId = booking.supplierId || booking.restaurantId;
+  if (_io && suppId) {
+    _io.to('user_' + suppId).emit('ORDER_UPDATED', {
       bookingId: booking.bookingId,
+      riderId: riderIdStr,
       riderName: rName,
-      transferStatus: 'TRANSFER_ACCEPTED_PENDING_HANDOVER',
-      message: `नया राइडर हैंडओवर पॉइंट पर पहुंच रहा है।`,
+      riderPhone: rPhone,
+      status: keptStatus,
+      deliveryStatus: 'OUT_FOR_DELIVERY',
+      transferStatus: 'TRANSFER_COMPLETED',
+      message: `ऑर्डर नए राइडर (${rName}) को ट्रांसफ़र हो गया है।`,
     });
   }
 
@@ -1692,49 +2101,30 @@ async function acceptOrderTransfer({ bookingId, riderId, latitude, longitude }) 
       rideId: booking.bookingId,
       bookingId: booking.bookingId,
       status: booking.status,
-      deliveryStatus: 'TRANSFER_ACCEPTED_PENDING_HANDOVER',
-      transferStatus: 'TRANSFER_ACCEPTED_PENDING_HANDOVER',
-      transferRiderId: booking.transferRiderId,
-      transferRiderName: booking.transferRiderName,
-      originalRiderId: booking.originalRiderId,
-      originalRiderName: booking.originalRiderName,
+      deliveryStatus: booking.deliveryStatus,
+      transferStatus: 'TRANSFER_COMPLETED',
+      riderId: riderIdStr,
+      riderName: rName,
+      previousRiderId: prevRiderId,
+      previousRiderName: prevRiderName,
     });
 
-    _io.emit('DELIVERY_REQUEST_CANCELLED', {
-      bookingId: booking.bookingId,
-      rideId: booking.bookingId,
-      reason: 'transfer_accepted',
-      assignedRiderId: riderId.toString(),
-      message: 'This transfer has already been accepted by another partner.',
-    });
-    _io.emit('ORDER_ASSIGNED_TO_OTHER', {
-      bookingId: booking.bookingId,
-      rideId: booking.bookingId,
-      assignedRiderId: riderId.toString(),
-    });
-    _io.emit('REMOVE_AVAILABLE_ORDER', {
+    const removePayload = {
       bookingId: booking.bookingId,
       orderId: booking.bookingId,
-      assignedRiderId: riderId.toString(),
-    });
+      rideId: booking.bookingId,
+      reason: 'transfer_accepted',
+      assignedRiderId: riderIdStr,
+      assignedRiderName: rName,
+      message: `This ride has already been accepted by ${rName}.`,
+    };
+    _io.emit('DELIVERY_REQUEST_CANCELLED', removePayload);
+    _io.emit('ORDER_ASSIGNED_TO_OTHER', removePayload);
+    _io.emit('REMOVE_AVAILABLE_ORDER', removePayload);
 
-    _io.to('riders_room').emit('DELIVERY_REQUEST_CANCELLED', {
-      bookingId: booking.bookingId,
-      rideId: booking.bookingId,
-      reason: 'transfer_accepted',
-      assignedRiderId: riderId.toString(),
-      message: 'This transfer has already been accepted by another partner.',
-    });
-    _io.to('riders_room').emit('ORDER_ASSIGNED_TO_OTHER', {
-      bookingId: booking.bookingId,
-      rideId: booking.bookingId,
-      assignedRiderId: riderId.toString(),
-    });
-    _io.to('riders_room').emit('REMOVE_AVAILABLE_ORDER', {
-      bookingId: booking.bookingId,
-      orderId: booking.bookingId,
-      assignedRiderId: riderId.toString(),
-    });
+    _io.to('riders_room').emit('DELIVERY_REQUEST_CANCELLED', removePayload);
+    _io.to('riders_room').emit('ORDER_ASSIGNED_TO_OTHER', removePayload);
+    _io.to('riders_room').emit('REMOVE_AVAILABLE_ORDER', removePayload);
   }
 
   return { success: true, booking, etaMinutes: eta };
@@ -1855,7 +2245,7 @@ async function verifyTransferHandover({ bookingId, riderId, otp }) {
         }
       }
     }
-  } catch (_) {}
+  } catch (_) { }
 
   if (prevRiderId) {
     emitToRider(prevRiderId, 'TRANSFER_COMPLETED', {
@@ -1963,7 +2353,7 @@ async function cancelOrderTransfer({ bookingId, riderId }) {
     });
     try {
       await User.findByIdAndUpdate(prevPending, { isAvailable: true });
-    } catch (_) {}
+    } catch (_) { }
   }
 
   booking.transferStatus = 'NONE';
@@ -1985,9 +2375,22 @@ async function cancelOrderTransfer({ bookingId, riderId }) {
 async function riderTransferOrder(bookingId, riderId, reason = 'Restaurant Is Late', transferLocation = null, details = '') {
   if (!bookingId || !riderId) return { success: false, message: 'bookingId and riderId required' };
 
-  // If reason is an emergency or transferLocation is provided, route to full handover flow
-  const emergencyReasons = ['Bike Puncture', 'Vehicle Breakdown', 'Minor Accident', 'Health Issue', 'Emergency', 'Other'];
-  if (transferLocation || emergencyReasons.includes(reason)) {
+  const existingOrder = await Booking.findOne({
+    $or: [{ bookingId }, { _id: mongoose.Types.ObjectId.isValid(bookingId) ? bookingId : null }],
+  }).select('status deliveryStatus riderStatus orderStage').lean();
+
+  const stUpper = String(existingOrder?.status || '').toUpperCase();
+  const dstUpper = String(existingOrder?.deliveryStatus || '').toUpperCase();
+  const stgLower = String(existingOrder?.orderStage || '').toLowerCase();
+  const isAlreadyPickedUp = Boolean(
+    ['FOOD_PICKED_UP', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'REACHED_CUSTOMER'].includes(stUpper) ||
+    ['PICKED_UP', 'OUT_FOR_DELIVERY', 'REACHED_CUSTOMER'].includes(dstUpper) ||
+    ['picked_up', 'going_to_customer', 'reached_customer'].includes(stgLower)
+  );
+
+  // If order is ALREADY picked up or emergency transferLocation provided, ALWAYS keep on original rider until accepted via requestOrderTransfer
+  const emergencyReasons = ['Bike Puncture', 'Vehicle Breakdown', 'Bike Issue', 'Minor Accident', 'Health Problem', 'Health Issue', 'Route Blocked', 'Other Emergency', 'Emergency Drop Issue', 'Emergency', 'Other'];
+  if (isAlreadyPickedUp || transferLocation || emergencyReasons.includes(reason)) {
     return await requestOrderTransfer({ bookingId, riderId, reason, transferLocation, details });
   }
 
@@ -2033,7 +2436,7 @@ async function riderTransferOrder(bookingId, riderId, reason = 'Restaurant Is La
         _onlineRiders.set(riderId.toString(), mem);
       }
     }
-  } catch (_) {}
+  } catch (_) { }
 
   console.log(`[RIDER_TRANSFER] 🔄 Order ${bookingId} transferred by rider ${riderId} (Reason: ${reason}). Searching next candidate.`);
 
@@ -2089,7 +2492,7 @@ async function riderTransferOrder(bookingId, riderId, reason = 'Restaurant Is La
     _io.to('booking_' + updated.bookingId).emit('RIDER_SEARCH_STATUS', searchPayload);
   }
 
-  setImmediate(function() {
+  setImmediate(function () {
     findAndDispatchNearestRider(updated.bookingId);
   });
 

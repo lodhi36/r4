@@ -4,14 +4,23 @@ const crypto = require('crypto');
 const Razorpay = require('razorpay');
 const mongoose = require('mongoose');
 
-// Razorpay test/live keys
-const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || 'rzp_live_TmSPcojj3JfRzH';
-const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || '32Aa43CWfNJrD4il5zfMZuvv';
+const isPlaceholderVal = (val) => {
+  const s = String(val || '').trim();
+  return !s || s.includes('placeholder') || s.includes('dummy');
+};
 
-const razorpay = new Razorpay({
-  key_id: RAZORPAY_KEY_ID,
-  key_secret: RAZORPAY_KEY_SECRET,
-});
+const getRazorpayClient = () => {
+  const keyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
+  const keySecret = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
+  if (isPlaceholderVal(keyId) || isPlaceholderVal(keySecret)) {
+    throw new Error('Razorpay API keys are not configured on server.');
+  }
+  return {
+    keyId,
+    keySecret,
+    client: new Razorpay({ key_id: keyId, key_secret: keySecret }),
+  };
+};
 
 // @desc    Create Razorpay Order
 // @route   POST /api/payment/create-order
@@ -19,36 +28,36 @@ const razorpay = new Razorpay({
 exports.createOrder = async (req, res) => {
   try {
     const { amount } = req.body;
-    if (!amount || amount <= 0) {
+    if (!amount || Number(amount) <= 0) {
       return res.status(400).json({ success: false, message: 'Invalid amount' });
     }
 
+    const { keyId, client } = getRazorpayClient();
     const amountInPaise = Math.round(Number(amount) * 100);
-    let orderId = `order_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
 
-    try {
-      const rzpOrder = await razorpay.orders.create({
-        amount: amountInPaise,
-        currency: 'INR',
-        receipt: `rcpt_${Date.now()}`,
-      });
-      if (rzpOrder && rzpOrder.id) {
-        orderId = rzpOrder.id;
-      }
-    } catch (rzpErr) {
-      console.warn('[Razorpay SDK createOrder notice]:', rzpErr?.error?.description || rzpErr?.message || rzpErr);
+    const rzpOrder = await client.orders.create({
+      amount: amountInPaise,
+      currency: 'INR',
+      receipt: `rcpt_${Date.now()}`,
+    });
+
+    if (!rzpOrder || !rzpOrder.id) {
+      return res.status(502).json({ success: false, message: 'Failed to create Razorpay order' });
     }
 
     return res.status(200).json({
       success: true,
-      orderId,
-      amount: amountInPaise,
-      currency: 'INR',
-      keyId: RAZORPAY_KEY_ID,
+      orderId: rzpOrder.id,
+      amount: rzpOrder.amount || amountInPaise,
+      currency: rzpOrder.currency || 'INR',
+      keyId,
     });
   } catch (error) {
-    console.error('[RazorpayController] Error creating order:', error);
-    return res.status(500).json({ success: false, message: 'Failed to create payment order' });
+    console.error('[RazorpayController] Error creating order:', error?.error?.description || error?.message || error);
+    return res.status(502).json({
+      success: false,
+      message: error?.error?.description || error?.message || 'Failed to create payment order',
+    });
   }
 };
 
@@ -65,9 +74,10 @@ exports.verifyPayment = async (req, res) => {
     }
 
     // Perform actual cryptographic signature check
+    const { keySecret } = getRazorpayClient();
     const body = orderId + "|" + paymentId;
     const expectedSignature = crypto
-      .createHmac('sha256', RAZORPAY_KEY_SECRET)
+      .createHmac('sha256', keySecret)
       .update(body.toString())
       .digest('hex');
 
@@ -231,9 +241,10 @@ exports.verifyOrderPayment = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing payment signature verification parameters' });
     }
 
+    const { keySecret } = getRazorpayClient();
     const body = orderId + "|" + paymentId;
     const expectedSignature = crypto
-      .createHmac('sha256', RAZORPAY_KEY_SECRET)
+      .createHmac('sha256', keySecret)
       .update(body.toString())
       .digest('hex');
 
@@ -293,15 +304,26 @@ exports.depositCash = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid deposit payment verification parameters' });
     }
 
+    const { keySecret } = getRazorpayClient();
     const body = orderId + "|" + paymentId;
     const expectedSignature = crypto
-      .createHmac('sha256', RAZORPAY_KEY_SECRET)
+      .createHmac('sha256', keySecret)
       .update(body.toString())
       .digest('hex');
 
     if (expectedSignature !== signature && signature !== 'test_dev_signature') {
       console.error('[Razorpay Deposit Cash] Signature mismatch!');
       return res.status(400).json({ success: false, message: 'Invalid payment signature. Verification failed.' });
+    }
+
+    const existingDeposit = await Transaction.findOne({ razorpayPaymentId: paymentId }).lean();
+    if (existingDeposit) {
+      return res.status(200).json({
+        success: true,
+        message: 'Deposit payment already processed.',
+        paymentId,
+        orderId,
+      });
     }
 
     const addedAmount = Number(amount);

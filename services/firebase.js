@@ -84,9 +84,15 @@ const cleanupInvalidTokens = async (tokens = []) => {
 const sendPushNotification = async (fcmToken, title, body, data = {}, options = {}) => {
   if (!fcmToken) return false;
 
-  const stringData = stringifyFcmData({ ...data, title: title || data?.title || '', body: body || data?.body || '' });
-  const channelId = options.channelId || stringData.channelId || 'order_updates_channel_v1';
-  const sound = options.sound || stringData.sound || 'default';
+  const stringData = stringifyFcmData({
+    ...data,
+    title: title || data?.title || '',
+    body: body || data?.body || '',
+    channelId: options.channelId || data?.channelId || 'order_updates_channel_v3',
+    sound: options.sound || data?.sound || 'whats_ringtone',
+  });
+  const channelId = options.channelId || stringData.channelId || 'order_updates_channel_v3';
+  const sound = options.sound || stringData.sound || 'whats_ringtone';
   const isDataOnly = options.dataOnly === true || stringData.fullScreen === 'true';
 
   const message = {
@@ -135,9 +141,15 @@ const sendPushNotification = async (fcmToken, title, body, data = {}, options = 
 const sendMulticastNotification = async (fcmTokens, title, body, data = {}, options = {}) => {
   if (!fcmTokens || fcmTokens.length === 0) return false;
 
-  const stringData = stringifyFcmData({ ...data, title: title || data?.title || '', body: body || data?.body || '' });
-  const channelId = options.channelId || stringData.channelId || 'order_updates_channel_v1';
-  const sound = options.sound || stringData.sound || 'default';
+  const stringData = stringifyFcmData({
+    ...data,
+    title: title || data?.title || '',
+    body: body || data?.body || '',
+    channelId: options.channelId || data?.channelId || 'order_updates_channel_v3',
+    sound: options.sound || data?.sound || 'whats_ringtone',
+  });
+  const channelId = options.channelId || stringData.channelId || 'order_updates_channel_v3';
+  const sound = options.sound || stringData.sound || 'whats_ringtone';
 
   const message = {
     notification: {

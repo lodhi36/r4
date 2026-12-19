@@ -764,10 +764,11 @@ const socketHandler = (io) => {
       try {
         const bookingId = data && (data.bookingId || data.orderId);
         const riderId   = data && (data.riderId || data.userId) || socket.userId;
+        const reason    = (data && data.reason) || 'Rider Declined';
         if (!bookingId || !riderId) return;
 
-        console.log(`[RIDER_REJECT] Rider ${riderId} rejected booking ${bookingId}`);
-        const result = await riderSearchService.riderRejectDelivery(bookingId, riderId.toString());
+        console.log(`[RIDER_REJECT] Rider ${riderId} rejected booking ${bookingId} (${reason})`);
+        const result = await riderSearchService.riderRejectDelivery(bookingId, riderId.toString(), reason);
         socket.emit('rider_reject_success', { bookingId, message: result.message });
       } catch (err) {
         console.error('[rider_reject_request] Error:', err.message);
@@ -3643,13 +3644,14 @@ status: COMPLETED`);
     });
 
     socket.on('ride_cancelled', async (data) => {
-      const { rideId, customerId, cancelledBy, cancellationReason } = data || {};
-      if (!rideId) return;
+      const { rideId, bookingId, customerId, cancelledBy, cancellationReason, reason } = data || {};
+      const bId = bookingId || rideId;
+      if (!bId) return;
 
-      if (global.activeSupplierDispatchTimers && global.activeSupplierDispatchTimers.has(rideId)) {
-        clearTimeout(global.activeSupplierDispatchTimers.get(rideId));
-        global.activeSupplierDispatchTimers.delete(rideId);
-        console.log(`⏱️ [20S DELAY CANCELLED via socket] Cleared supplier dispatch timer for #${rideId}`);
+      if (global.activeSupplierDispatchTimers && global.activeSupplierDispatchTimers.has(bId)) {
+        clearTimeout(global.activeSupplierDispatchTimers.get(bId));
+        global.activeSupplierDispatchTimers.delete(bId);
+        console.log(`⏱️ [20S DELAY CANCELLED via socket] Cleared supplier dispatch timer for #${bId}`);
       }
 
       const rawActor = String(cancelledBy || '').toUpperCase();
@@ -3663,85 +3665,23 @@ status: COMPLETED`);
       } else {
         actor = 'CUSTOMER';
       }
-      const statusToSet = 'CANCELLED';
 
-      let assignedRiderId = null;
-      let updatedRide = null;
-      if (pendingRides.has(rideId)) {
-        const ride = pendingRides.get(rideId);
-        assignedRiderId = ride.acceptedBy?.riderId || null;
-        ride.status = statusToSet;
-        pendingRides.set(rideId, ride);
-        updatedRide = ride;
-      }
-      console.log(`🚫 [Booking Cancelled by ${actor}] Ride ${rideId}`);
-
+      const finalReason = cancellationReason || reason || `Cancelled by ${actor.toLowerCase()}`;
       try {
-        await Booking.findOneAndUpdate({ bookingId: rideId }, { 
-          status: statusToSet, 
-          cancellationReason: cancellationReason || `Cancelled by ${actor.toLowerCase()}`,
-          cancelledBy: actor,
-          cancelledAt: new Date()
-        });
-      } catch (err) {
-        console.error('[Socket] Error updating booking to cancelled in DB:', err);
-      }
-
-      const payload = {
-        bookingId: rideId,
-        rideId,
-        status: statusToSet,
-        cancelledBy: actor,
-        cancellationReason: cancellationReason || `Cancelled by ${actor.toLowerCase()}`,
-        updatedAt: new Date()
-      };
-
-      io.emit('booking_status_updated', payload);
-      io.emit('service_cancelled', payload);
-      io.emit('ride_cancelled', payload);
-
-      if (customerId) {
-        io.to(`user_${customerId}`).emit('booking_status_updated', payload);
-        io.to(`user_${customerId}`).emit('service_cancelled', payload);
-        io.to(`user_${customerId}`).emit('ride_cancelled', payload);
-      }
-      if (assignedRiderId) {
-        io.to(`user_${assignedRiderId}`).emit('booking_status_updated', payload);
-        io.to(`user_${assignedRiderId}`).emit('service_cancelled', payload);
-        io.to(`user_${assignedRiderId}`).emit('ride_cancelled', payload);
-      }
-
-      if (!isProvider) {
-        // Legacy support alerts for other riders
-        io.to('riders_room').emit('booking_cancelled_by_customer', { rideId, cancelledBy: actor, reason: cancellationReason });
-        io.to('riders_room').emit('ride_cancelled_by_customer', { rideId, cancelledBy: actor, reason: cancellationReason });
-        if (assignedRiderId) {
-          onlineRiders.forEach((riderInfo) => {
-            if (riderInfo.riderId === assignedRiderId) {
-              io.to(riderInfo.socketId).emit('booking_cancelled_by_customer', {
-                rideId,
-                message: 'Customer ne booking cancel kar di.',
-                cancelledBy: actor,
-                reason: cancellationReason
-              });
-            }
-          });
+        const bookingController = require('../controllers/bookingController');
+        if (typeof bookingController.cancelOrderCore === 'function') {
+          await bookingController.cancelOrderCore(bId, finalReason, actor, data?.riderCurrentCoords || null, null);
         }
+      } catch (err) {
+        console.error('[Socket ride_cancelled] cancelOrderCore error:', err.message);
       }
 
-      console.log(`[BOOKING_SOCKET] UPDATE
-bookingId: ${rideId}
-status: ${statusToSet}`);
-
-      socket.emit('ride_cancel_success', { rideId });
-      if (updatedRide) {
-        io.to('admin_tracking').emit('ride_update_admin', updatedRide);
-      }
+      socket.emit('ride_cancel_success', { rideId: bId, bookingId: bId });
     });
 
     socket.on('service_cancelled', async (data) => {
       try {
-        const { rideId, bookingId, cancelledBy, cancellationReason, reason, providerId, customerId } = data || {};
+        const { rideId, bookingId, cancelledBy, cancellationReason, reason } = data || {};
         const bId = bookingId || rideId;
         if (!bId) return;
 
@@ -3763,62 +3703,10 @@ status: ${statusToSet}`);
           normalizedCancelledBy = 'CUSTOMER';
         }
 
-        if (pendingRides.has(bId)) {
-          const r = pendingRides.get(bId);
-          r.status = 'CANCELLED';
-          pendingRides.set(bId, r);
-        }
-
-        const newStatus = 'CANCELLED';
         const finalReason = cancellationReason || reason || `Cancelled by ${normalizedCancelledBy.toLowerCase()}`;
-
-        const updateData = {
-          status: newStatus,
-          cancelledBy: normalizedCancelledBy,
-          cancellationReason: finalReason,
-          cancelledAt: new Date()
-        };
-
-        if (providerId) {
-          updateData.providerId = providerId;
-        }
-
-        const updatedBooking = await Booking.findOneAndUpdate(
-          { $or: [{ bookingId: bId }, { _id: mongoose.Types.ObjectId.isValid(bId) ? bId : null }] },
-          { $set: updateData },
-          { new: true }
-        );
-
-        console.log(`🚫 [SOCKET CANCEL SUCCESS]: Booking ${bId} cancelled by ${normalizedCancelledBy}. DB Updated.`);
-
-        const payload = {
-          bookingId: bId,
-          rideId: bId,
-          status: newStatus,
-          cancelledBy: normalizedCancelledBy,
-          cancellationReason: finalReason,
-          reason: finalReason,
-          providerId: updatedBooking ? updatedBooking.providerId : providerId,
-          customerId: updatedBooking ? updatedBooking.customerId : customerId,
-          updatedAt: new Date()
-        };
-
-        io.emit('booking_status_updated', payload);
-        io.emit('service_cancelled', payload);
-        io.emit('ride_cancelled', payload);
-
-        // Also emit to specific users
-        const finalCustId = updatedBooking ? updatedBooking.customerId : customerId;
-        const finalProvId = updatedBooking ? updatedBooking.providerId : providerId;
-        if (finalCustId) {
-          io.to(`user_${finalCustId}`).emit('booking_status_updated', payload);
-          io.to(`user_${finalCustId}`).emit('service_cancelled', payload);
-          io.to(`user_${finalCustId}`).emit('ride_cancelled', payload);
-        }
-        if (finalProvId) {
-          io.to(`user_${finalProvId}`).emit('booking_status_updated', payload);
-          io.to(`user_${finalProvId}`).emit('service_cancelled', payload);
-          io.to(`user_${finalProvId}`).emit('ride_cancelled', payload);
+        const bookingController = require('../controllers/bookingController');
+        if (typeof bookingController.cancelOrderCore === 'function') {
+          await bookingController.cancelOrderCore(bId, finalReason, normalizedCancelledBy, data?.riderCurrentCoords || null, null);
         }
       } catch (err) {
         console.error('❌ [SOCKET CANCEL ERROR]:', err.message);

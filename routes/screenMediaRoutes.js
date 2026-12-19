@@ -374,6 +374,7 @@ const normalizeScreenId = (rawId) => {
 // GET /api/screen-media — Get all screen configurations
 router.get('/', async (req, res) => {
   try {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     await ensureScreensSeeded();
     const screens = await ScreenMedia.find({}, { 'lottieConfig.rawJson': 0 }).sort({ isRestricted: 1, createdAt: 1 }).lean();
     res.json({ success: true, screens });
@@ -386,6 +387,7 @@ router.get('/', async (req, res) => {
 // GET /api/screen-media/:screenId or /api/screen-media/screen/:screenId — Get configuration for a single screen
 router.get(['/screen/:screenId', '/:screenId'], async (req, res) => {
   try {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     await ensureScreensSeeded();
     const sid = normalizeScreenId(req.params.screenId);
     const cacheKey = `screen_media_${sid}`;
@@ -394,7 +396,7 @@ router.get(['/screen/:screenId', '/:screenId'], async (req, res) => {
       return res.json({ success: true, screen: cached, cached: true });
     }
 
-    let screen = await ScreenMedia.findOne({ screenId: sid }, { 'lottieConfig.rawJson': 0 });
+    let screen = await ScreenMedia.findOne({ screenId: sid });
     if (!screen) {
       const defaultDef = DEFAULT_SCREENS.find((s) => s.screenId === sid);
       if (defaultDef) {
@@ -472,6 +474,7 @@ router.post('/:screenId/upload', (req, res, next) => {
             throw new Error('No animation JSON found inside .lottie package');
           }
           fileBufferToSave = Buffer.from(JSON.stringify(extractedJson), 'utf8');
+          lottieConfig.rawJson = fileBufferToSave.length <= 450 * 1024 ? extractedJson : null;
         } catch (unzipErr) {
           return res.status(400).json({
             success: false,
@@ -485,6 +488,7 @@ router.post('/:screenId/upload', (req, res, next) => {
           if (typeof jsonContent !== 'object' || jsonContent === null) {
             throw new Error('Root JSON structure must be an object');
           }
+          lottieConfig.rawJson = fileBufferToSave.length <= 450 * 1024 ? jsonContent : null;
         } catch (jsonErr) {
           return res.status(400).json({
             success: false,
@@ -492,12 +496,9 @@ router.post('/:screenId/upload', (req, res, next) => {
           });
         }
       }
-      // CRITICAL: Never store massive multi-megabyte JSON in MongoDB document!
-      // The animation is saved to disk as a static JSON file in uploads/ and fetched by clients via lottieUrl.
-      lottieConfig.rawJson = null;
     }
 
-    // Save file to disk (optimize images with Sharp and persist <= 500KB as data URI so banners survive cloud spin-downs and sync across Admin/App)
+    // Save file to disk (optimize images with Sharp and persist <= 480KB as data URI so banners survive cloud spin-downs and sync across Admin/App)
     const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
     let filename = `screen-${sid.toLowerCase()}-${uniqueSuffix}${fileExtToSave}`;
     let mediaUrl = `/uploads/${filename}`;
@@ -507,10 +508,16 @@ router.post('/:screenId/upload', (req, res, next) => {
       fs.writeFileSync(destinationPath, fileBufferToSave);
     } else {
       try {
-        const compressedBuffer = await sharp(fileBufferToSave)
+        let compressedBuffer = await sharp(fileBufferToSave)
           .resize({ width: 1200, withoutEnlargement: true })
           .webp({ quality: 85, effort: 4 })
           .toBuffer();
+        if (compressedBuffer.length > 480 * 1024) {
+          compressedBuffer = await sharp(fileBufferToSave)
+            .resize({ width: 900, withoutEnlargement: true })
+            .webp({ quality: 70, effort: 4 })
+            .toBuffer();
+        }
         filename = `screen-${sid.toLowerCase()}-${uniqueSuffix}.webp`;
         const destinationPath = path.join(uploadDir, filename);
         fs.writeFileSync(destinationPath, compressedBuffer);
@@ -636,12 +643,15 @@ router.post('/:screenId/upload', (req, res, next) => {
         };
         const bannerTarget = targetMap[sid] || sid;
 
-        let banner = await Banner.findOne({
-          $or: [
-            { imageUrl: mediaUrl },
-            { imageUrl: mediaUrl.startsWith('/') ? mediaUrl : `/${mediaUrl}` }
-          ]
-        });
+        const isSingleSlotSplash = ['CUSTOMER_SPLASH', 'SUPPLIER_SPLASH', 'DELIVERY_SPLASH', 'SPLASH'].includes(bannerTarget);
+        let banner = isSingleSlotSplash
+          ? await Banner.findOne({ target: bannerTarget })
+          : await Banner.findOne({
+              $or: [
+                { imageUrl: mediaUrl },
+                { imageUrl: mediaUrl.startsWith('/') ? mediaUrl : `/${mediaUrl}` }
+              ]
+            });
 
         if (!banner) {
           banner = await Banner.create({
@@ -652,9 +662,13 @@ router.post('/:screenId/upload', (req, res, next) => {
             title: screen.title || `${screen.screenName || bannerTarget} Spotlight`,
           });
         } else {
+          banner.imageUrl = mediaUrl;
           banner.status = 'Active';
           banner.target = bannerTarget;
           await banner.save();
+          if (isSingleSlotSplash) {
+            await Banner.deleteMany({ target: bannerTarget, _id: { $ne: banner._id } });
+          }
         }
 
         const io = req.app.get('io') || global.io;

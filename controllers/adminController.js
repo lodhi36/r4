@@ -438,7 +438,7 @@ exports.updateUserStatus = async (req, res) => {
 
     if (action === 'updateStatus' || action === 'verification' || action === 'approval') {
       const isApproved = String(status || '').toUpperCase() === 'APPROVED' || String(status || '').toLowerCase() === 'verified';
-      
+
       const updateFields = isApproved ? {
         approvalStatus: 'APPROVED',
         verificationStatus: 'verified',
@@ -814,9 +814,9 @@ exports.updateWithdrawalStatus = async (req, res) => {
           await sendPushNotification(targetU.pushToken, notifTitle, notifText, {
             type: 'withdrawal_rejected',
             withdrawalId: String(rejectedDoc._id),
-          }).catch(() => {});
+          }).catch(() => { });
         }
-      } catch (nErr) {}
+      } catch (nErr) { }
 
       try {
         if (_io) {
@@ -835,7 +835,7 @@ exports.updateWithdrawalStatus = async (req, res) => {
           _io.to(`user_${rejectedDoc.userId}`).emit('earnings_updated', payload);
           _io.emit('withdrawal_updated', payload);
         }
-      } catch (sErr) {}
+      } catch (sErr) { }
 
       return res.json({ success: true, message: 'Withdrawal request rejected and balance restored.', withdrawal: rejectedDoc });
     }
@@ -948,9 +948,9 @@ exports.updateWithdrawalStatus = async (req, res) => {
         await sendPushNotification(targetU.pushToken, 'Withdrawal Approved ✅', exactApprovalMsg, {
           type: 'withdrawal_approved',
           withdrawalId: String(approvedDoc._id),
-        }).catch(() => {});
+        }).catch(() => { });
       }
-    } catch (nErr) {}
+    } catch (nErr) { }
 
     try {
       if (_io) {
@@ -968,7 +968,7 @@ exports.updateWithdrawalStatus = async (req, res) => {
         _io.to(`user_${approvedDoc.userId}`).emit('wallet_updated', { type: 'withdrawal', status: 'approved' });
         _io.emit('withdrawal_updated', socketPayload);
       }
-    } catch (sErr) {}
+    } catch (sErr) { }
 
     return res.json({ success: true, message: 'Withdrawal request approved.', withdrawal: approvedDoc });
   } catch (error) {
@@ -1265,15 +1265,30 @@ exports.uploadBanner = async (req, res) => {
 
 function personalizeNotificationText(template, userObj) {
   const raw = String(template || '').trim();
-  const cleanName = String(userObj?.name || userObj?.restaurantName || userObj?.ownerName || '').trim();
-  if (cleanName) {
-    return raw.replace(/\{name\}/gi, cleanName);
+  const cleanName = String(
+    userObj?.name || userObj?.restaurantName || userObj?.ownerName || userObj?.username || ''
+  ).trim();
+  if (!raw) return cleanName;
+
+  if (/\{name\}/i.test(raw)) {
+    if (cleanName) {
+      return raw.replace(/\{name\}/gi, cleanName);
+    }
+    return raw
+      .replace(/\s+\{name\}/gi, '')
+      .replace(/\{name\}\s*/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
   }
-  return raw
-    .replace(/\s+\{name\}/gi, '')
-    .replace(/\{name\}\s*/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+
+  if (cleanName) {
+    const lowerRaw = raw.toLowerCase();
+    const lowerName = cleanName.toLowerCase();
+    if (!lowerRaw.startsWith(lowerName)) {
+      return `${cleanName}, ${raw}`;
+    }
+  }
+  return raw;
 }
 
 exports.sendAdminNotification = async (req, res) => {
@@ -1402,43 +1417,43 @@ exports.sendAdminNotification = async (req, res) => {
       });
     }
 
-    // Send personalized FCM Push Notifications (handling partial failures & invalid tokens)
-    const hasNamePlaceholder = /\{name\}/i.test(message);
+    // Send personalized FCM Push Notifications (auto-prepends each rider/user name)
     let fcmSuccessCount = 0;
     let fcmFailureCount = 0;
     const usersWithTokens = targetUsers.filter((u) => Boolean(u.pushToken));
     if (usersWithTokens.length > 0) {
-      if (!hasNamePlaceholder) {
-        try {
-          const tokens = usersWithTokens.map((u) => u.pushToken);
-          const fcmRes = await sendMulticastNotification(tokens, resolvedTitle, message.trim(), {
-            type: 'ADMIN',
-            image: imageUrl || '',
-          });
-          fcmSuccessCount = fcmRes?.successCount || 0;
-          fcmFailureCount = fcmRes?.failureCount || 0;
-        } catch (fcmErr) {
-          console.error('[sendAdminNotification] FCM Error:', fcmErr.message);
-        }
-      } else {
-        const results = await Promise.allSettled(
-          usersWithTokens.map(async (u) => {
-            const personalText = personalizeNotificationText(message, u);
-            const r = await sendPushNotification(u.pushToken, resolvedTitle, personalText, {
+      const results = await Promise.allSettled(
+        usersWithTokens.map(async (u) => {
+          const personalText = personalizeNotificationText(message, u);
+          const recipientName = String(u?.name || u?.restaurantName || u?.ownerName || u?.username || '').trim();
+          const r = await sendPushNotification(
+            u.pushToken,
+            resolvedTitle,
+            personalText,
+            {
               type: 'ADMIN',
+              isAdminNotification: 'true',
+              recipientName,
               image: imageUrl || '',
-            });
-            if (r && r.success === false && String(r.error || '').includes('registration-token-not-registered')) {
-              await User.updateOne({ _id: u._id }, { $unset: { pushToken: 1 } }).catch(() => {});
+              channelId: 'admin_alert_channel_v1',
+              sound: 'whats_ringtone',
+            },
+            {
+              dataOnly: true,
+              channelId: 'admin_alert_channel_v1',
+              sound: 'whats_ringtone',
             }
-            return r;
-          })
-        );
-        results.forEach((r) => {
-          if (r.status === 'fulfilled' && r.value?.success) fcmSuccessCount += 1;
-          else fcmFailureCount += 1;
-        });
-      }
+          );
+          if (r && r.success === false && String(r.error || '').includes('registration-token-not-registered')) {
+            await User.updateOne({ _id: u._id }, { $unset: { pushToken: 1 } }).catch(() => { });
+          }
+          return r;
+        })
+      );
+      results.forEach((r) => {
+        if (r.status === 'fulfilled' && r.value?.success) fcmSuccessCount += 1;
+        else fcmFailureCount += 1;
+      });
     }
 
     res.json({
@@ -1514,6 +1529,8 @@ exports.deleteAdminNotification = async (req, res) => {
     if (_io) {
       _io.emit('admin_notification_deleted', { id, title, text, createdAt });
     }
+
+    res.json({ success: true, message: 'Admin notification deleted' });
 
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -1892,8 +1909,8 @@ exports.getPartnerPerformanceByPhone = async (req, res) => {
     const roleQuery = roleFilter === 'rider'
       ? { role: { $in: ['rider', 'delivery_partner', 'driver', 'provider'] } }
       : roleFilter === 'supplier'
-      ? { role: { $in: ['supplier', 'seller_partner', 'restaurant', 'store'] } }
-      : { role: { $in: ['rider', 'delivery_partner', 'driver', 'provider', 'supplier', 'seller_partner', 'restaurant', 'store'] } };
+        ? { role: { $in: ['supplier', 'seller_partner', 'restaurant', 'store'] } }
+        : { role: { $in: ['rider', 'delivery_partner', 'driver', 'provider', 'supplier', 'seller_partner', 'restaurant', 'store'] } };
 
     const partner = await User.findOne({
       ...roleQuery,
@@ -2009,7 +2026,7 @@ exports.getPartnerPerformanceByPhone = async (req, res) => {
 exports.revealPartnerDocument = async (req, res) => {
   try {
     const AuditLog = require('../models/AuditLog');
-    const partner = await User.findById(req.params.userId).select('aadhaarNumber panNumber panCard verifiedFaceImage aadhaarDocument panDocument drivingLicense documentVerification').lean();
+    const partner = await User.findById(req.params.userId).select('aadhaarNumber panNumber panCard verifiedFaceImage aadhaarDocument panDocument drivingLicense drivingLicenseDocument documentVerification').lean();
     if (!partner) {
       return res.status(404).json({ success: false, message: 'Partner not found.' });
     }
@@ -2031,7 +2048,7 @@ exports.revealPartnerDocument = async (req, res) => {
         selfie: partner.verifiedFaceImage || '',
         aadhaar: partner.aadhaarDocument || '',
         pan: partner.panDocument || '',
-        drivingLicense: partner.drivingLicense || '',
+        drivingLicense: partner.drivingLicenseDocument || partner.drivingLicense || '',
       },
       documentVerification: partner.documentVerification || {},
     });
@@ -2093,10 +2110,10 @@ exports.reviewPartnerDocument = async (req, res) => {
 
     if (action === 'REJECT') {
       const msg = `Your ${docType.toUpperCase()} document was rejected: ${String(reason).trim()}. Please re-upload.`;
-      await Notification.create({ receiver: user._id, title: 'Document Rejected ❌', text: msg, type: 'kyc' }).catch(() => {});
+      await Notification.create({ receiver: user._id, title: 'Document Rejected ❌', text: msg, type: 'kyc' }).catch(() => { });
       if (user.pushToken && user.notificationsEnabled !== false) {
         const { sendPushNotification } = require('../services/firebase');
-        await sendPushNotification(user.pushToken, 'Document Rejected ❌', msg, { type: 'document_rejected', docType }).catch(() => {});
+        await sendPushNotification(user.pushToken, 'Document Rejected ❌', msg, { type: 'document_rejected', docType }).catch(() => { });
       }
     }
 

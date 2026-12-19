@@ -3029,33 +3029,31 @@ databaseUpdated: true`);
           }
         }
 
-        // 2. Credit Rider for exact delivery fee paid by customer (Idempotent: exactly once per bookingId)
+        // 2. Credit Rider delivery ledger record (Idempotent: exactly once per bookingId; authoritative totals synced below via walletService)
         if (effectiveRiderId && riderEarnedAmount > 0) {
           try {
             const existingRiderTx = await Transaction.findOne({
               userId: effectiveRiderId,
-              description: { $regex: String(booking.bookingId) }
+              bookingId: String(booking.bookingId),
+              type: 'delivery_earning',
             }).lean();
 
             if (!existingRiderTx) {
               await Transaction.create({
                 userId: effectiveRiderId,
+                bookingId: String(booking.bookingId),
+                idempotencyKey: `rider_delivery_earning:${String(booking.bookingId)}:${String(effectiveRiderId)}`,
+                referenceId: `rider_delivery_earning:${String(booking.bookingId)}:${String(effectiveRiderId)}`,
+                role: 'rider',
                 type: 'delivery_earning',
                 amount: riderEarnedAmount,
                 currency: 'INR',
                 status: 'completed',
                 description: `Delivery fee earned for Order #${booking.bookingId} (${booking.restaurantName || 'Store'} → ${booking.customerName || 'Customer'})`,
               });
-              await User.findByIdAndUpdate(effectiveRiderId, {
-                $inc: {
-                  walletBalance: riderEarnedAmount,
-                  totalEarnings: riderEarnedAmount,
-                  availableBalance: riderEarnedAmount,
-                }
-              }).catch(() => { });
-              console.log(`💾 [RIDER TRANSACTION SAVED]: Delivery earning of ₹${riderEarnedAmount} credited to wallet for rider ${effectiveRiderId}`);
+              console.log(`💾 [RIDER TRANSACTION SAVED]: Delivery earning of ₹${riderEarnedAmount} recorded for rider ${effectiveRiderId}`);
             } else {
-              console.log(`⚡ [IDEMPOTENT RIDER EARNING]: Delivery earning for #${booking.bookingId} already credited to rider ${effectiveRiderId}.`);
+              console.log(`⚡ [IDEMPOTENT RIDER EARNING]: Delivery earning for #${booking.bookingId} already recorded.`);
             }
           } catch (rErr) {
             console.error('Error saving rider transaction on completion:', rErr.message);
@@ -4244,16 +4242,17 @@ exports.riderAcceptDelivery = async (req, res) => {
   }
 };
 
-// Rider Rejects Delivery Assignment via API
+// Rider Rejects or Denies Delivery Assignment via API
 exports.riderRejectDelivery = async (req, res) => {
   try {
     const bookingId = req.params.bookingId || req.body.bookingId;
     const riderId = req.body.riderId || req.user?._id || req.user?.id;
+    const reason = req.body.reason || 'Rider Declined';
     if (!bookingId || !riderId) {
       return res.status(400).json({ success: false, error: 'bookingId and riderId are required' });
     }
 
-    const result = await riderSearchService.riderRejectDelivery(bookingId, riderId.toString());
+    const result = await riderSearchService.riderRejectDelivery(bookingId, riderId.toString(), reason);
     return res.status(200).json(result);
   } catch (err) {
     console.error('Error in riderRejectDelivery:', err);
@@ -4553,17 +4552,25 @@ exports.getPendingRiderRequest = async (req, res) => {
       return res.status(200).json({ success: true, hasPending: false, request: null });
     }
 
-    // Strictly return ONLY an actively dispatched request targeted to THIS rider within the last 2 minutes
+    // Strictly return ONLY an actively dispatched normal or transfer request targeted to THIS rider within the last 2 minutes
     const freshCutoff = new Date(Date.now() - 2 * 60 * 1000);
     let booking = await Booking.findOne({
-      status: { $in: ['PREPARING', 'FOOD_READY', 'READY_FOR_PICKUP', 'ACCEPTED', 'RESTAURANT_ACCEPTED'] },
-      riderId: { $in: [null, ''] },
-      assignedRiderId: { $in: [null, ''] },
       pendingRiderId: riderId,
-      deliveryStatus: 'RIDER_REQUESTED',
       orderStage: { $nin: ['delivered', 'cancelled'] },
       rejectedRiders: { $ne: riderId },
       updatedAt: { $gte: freshCutoff },
+      $or: [
+        {
+          status: { $in: ['PREPARING', 'FOOD_READY', 'READY_FOR_PICKUP', 'ACCEPTED', 'RESTAURANT_ACCEPTED'] },
+          riderId: { $in: [null, ''] },
+          assignedRiderId: { $in: [null, ''] },
+          deliveryStatus: 'RIDER_REQUESTED',
+        },
+        {
+          transferStatus: 'TRANSFER_REQUESTED',
+          status: { $nin: ['DELIVERED', 'COMPLETED', 'CANCELLED', 'CANCELLED_BY_CUSTOMER', 'CANCELLED_BY_RESTAURANT'] },
+        },
+      ],
     }).sort({ updatedAt: -1 });
 
     if (!booking) {
@@ -4671,7 +4678,20 @@ exports.getPendingRiderRequest = async (req, res) => {
       realDropDist = dist;
     }
 
+    const isTransferReq = booking.transferStatus === 'TRANSFER_REQUESTED';
     const requestPayload = {
+      isTransfer: isTransferReq,
+      isTransferRequest: isTransferReq,
+      isPickedUp: isTransferReq || ['FOOD_PICKED_UP', 'PICKED_UP', 'OUT_FOR_DELIVERY'].includes(String(booking.status || '').toUpperCase()),
+      orderPickedUp: isTransferReq || ['FOOD_PICKED_UP', 'PICKED_UP', 'OUT_FOR_DELIVERY'].includes(String(booking.status || '').toUpperCase()),
+      pickupStatusLabel: isTransferReq ? 'Order Already Picked Up' : '',
+      originalRiderId: booking.originalRiderId || null,
+      originalRiderName: booking.originalRiderName || '',
+      originalRiderPhone: booking.originalRiderPhone || '',
+      originalRiderPhoto: booking.originalRiderPhoto || booking.riderPhoto || '',
+      transferReason: booking.transferReason || '',
+      handoverLocation: booking.transferLocation || null,
+      handoverAddress: booking.transferLocation?.address || '',
       bookingId: booking.bookingId,
       orderId: booking.bookingId,
       _id: booking._id,
@@ -4683,9 +4703,9 @@ exports.getPendingRiderRequest = async (req, res) => {
       restaurantId: targetRestoId || '',
       restaurantName: restoName || 'Restaurant',
       restaurantPhone: restoPhone,
-      pickupAddress: restoAddress || 'Store Location',
-      pickupLatitude: pLat || null,
-      pickupLongitude: pLon || null,
+      pickupAddress: isTransferReq && booking.transferLocation?.address ? `Handover Point: ${booking.transferLocation.address}` : (restoAddress || 'Store Location'),
+      pickupLatitude: isTransferReq && booking.transferLocation?.latitude ? booking.transferLocation.latitude : (pLat || null),
+      pickupLongitude: isTransferReq && booking.transferLocation?.longitude ? booking.transferLocation.longitude : (pLon || null),
       supplierBusinessAddress: booking.supplierBusinessAddress || restoAddress || 'Store Location',
       supplierBusinessLatitude: booking.supplierBusinessLatitude || pLat || null,
       supplierBusinessLongitude: booking.supplierBusinessLongitude || pLon || null,
@@ -4722,6 +4742,8 @@ exports.getPendingRiderRequest = async (req, res) => {
       preparationTime: booking.preparationTime || 15,
       status: booking.status || 'PREPARING',
       deliveryStatus: booking.deliveryStatus,
+      orderStage: booking.orderStage || 'none',
+      timeoutMs: 30000,
       items: itemsList,
       cartItems: itemsList,
     };
@@ -6773,3 +6795,5 @@ exports.getRiderLeaderboard = async (req, res) => {
     return res.status(500).json({ success: false, message: 'Failed to load rider leaderboard.' });
   }
 };
+
+exports.cancelOrderCore = cancelOrderCore;

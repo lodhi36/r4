@@ -722,6 +722,10 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    originalRiderPhoto: {
+      type: String,
+      default: null,
+    },
     transferRiderId: {
       type: String,
       default: null,

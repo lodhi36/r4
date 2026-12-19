@@ -32,6 +32,11 @@ const NotificationSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  hiddenByReceiver: {
+    type: Boolean,
+    default: false,
+    index: true,
+  },
   orderId: {
     type: String,
     default: null,

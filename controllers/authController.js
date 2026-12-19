@@ -342,10 +342,16 @@ const register = async (req, res, next) => {
       openingTime: isSuppReg ? (openingTime || '10:00 AM') : undefined,
       closingTime: isSuppReg ? (closingTime || '11:00 PM') : undefined,
       upiId: upiId ? upiId.trim() : '',
-      // Delivery Fleet Fields
+      // Delivery Fleet & KYC Document Fields
       vehicleType: req.body.vehicleType || 'Bike',
       vehicleNumber: req.body.vehicleNumber ? String(req.body.vehicleNumber).trim().toUpperCase() : '',
       drivingLicense: req.body.drivingLicense ? String(req.body.drivingLicense).trim().toUpperCase() : '',
+      drivingLicenseDocument: req.body.drivingLicenseDocument || '',
+      aadhaarNumber: req.body.aadhaarNumber ? String(req.body.aadhaarNumber).trim() : '',
+      aadhaarDocument: req.body.aadhaarDocument || '',
+      panCard: req.body.panCard ? String(req.body.panCard).trim().toUpperCase() : (panNumber ? String(panNumber).trim().toUpperCase() : ''),
+      panNumber: req.body.panNumber ? String(req.body.panNumber).trim().toUpperCase() : (req.body.panCard ? String(req.body.panCard).trim().toUpperCase() : ''),
+      panDocument: req.body.panDocument || '',
       approvalStatus: (targetRole === 'supplier' || targetRole === 'rider') ? 'PENDING' : 'APPROVED',
       // Open Location Model (no forced delivery zone assignment)
       zone: req.body.zone || req.body.selectedZone || '',
